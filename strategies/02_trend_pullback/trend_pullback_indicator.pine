@@ -1,0 +1,990 @@
+// SPDX-License-Identifier: MIT
+// =============================================================================
+//  PA 顺势回撤入场 + EMA 推动理论 · BTC / GOLD 专属调优版
+//  Trend Pullback Indicator (TPI)
+// -----------------------------------------------------------------------------
+//  策略定位：
+//      "顺势回撤入场" 在多个交易者验证下被认为是回报-风险比最优的入场范式之一。
+//      本指标在传统三要素（趋势 + 回撤 + PA 反转）之上叠加 "EMA 推动理论"：
+//          ① 多头排列：EMA20 > EMA60 > EMA144（空头反之）
+//          ② 均线扇形发散（间距 ≥ N × ATR），证明趋势在"被推动"
+//          ③ EMA20 斜率持续向上（空头反之）
+//          ④ 回撤期间 EMA20 / EMA60 没有交叉（推动未失效）
+//
+//  双层预设：
+//      assetPreset: BTC / GOLD / Custom
+//      tfPreset   : Auto / 15m / 30m / 1H / 4H / D / Custom
+//      勾选"🔧 覆盖预设"后下方所有手动参数立即生效（覆盖预设硬编码值）
+//
+//  目标胜率：BTC 1H 默认参数 ≥ 60%（GOLD 1H 类似）
+// =============================================================================
+//@version=6
+indicator("Trend Pullback Indicator",
+     shorttitle="TPI",
+     overlay=true,
+     max_lines_count=500,
+     max_labels_count=500,
+     max_boxes_count=100)
+
+// =============================================================================
+// 0. 双层预设
+// =============================================================================
+grpPreset = "① 预设（品种 × 周期）"
+assetPreset = input.string("BTC", "品种（BTC / GOLD / Custom）",
+     options=["BTC","GOLD","Custom"], group=grpPreset)
+tfPreset    = input.string("Auto", "周期预设（Auto = 按当前图表自动）",
+     options=["Auto","15m","30m","1H","4H","D","Custom"], group=grpPreset)
+overridePreset = input.bool(false, "🔧 覆盖预设（启用下方手动参数）",
+     tooltip="勾选后，下方所有手动参数立即覆盖预设。不勾选则按 assetPreset × tfPreset 自动套用最优值。",
+     group=grpPreset)
+
+// 自动周期识别：用 timeframe.in_seconds() 判断当前图表周期
+curTfSec = timeframe.in_seconds(timeframe.period)
+autoTf   = curTfSec <= 900         ? "15m"
+     : curTfSec <= 1800            ? "30m"
+     : curTfSec <= 3600            ? "1H"
+     : curTfSec <= 14400           ? "4H"
+     : "D"
+effTf    = tfPreset == "Auto" ? autoTf : tfPreset
+
+useCustomParams = (assetPreset == "Custom") or (tfPreset == "Custom") or overridePreset
+
+// =============================================================================
+// 1. 主开关
+// =============================================================================
+grpCore = "② 核心开关"
+allowLong  = input.bool(true, "允许多头信号", group=grpCore)
+allowShort = input.bool(true, "允许空头信号", group=grpCore)
+
+// =============================================================================
+// 2. 均线 + ATR
+// =============================================================================
+grpMA = "③ 均线 / ATR"
+maFastLen_i = input.int(20,  "EMA 快线（短周期推动核心）", minval=5,   group=grpMA)
+maMidLen_i  = input.int(60,  "EMA 中线（中期趋势）",       minval=10,  group=grpMA)
+maSlowLen_i = input.int(144, "EMA 慢线（长期方向）",       minval=20,  group=grpMA)
+atrLen_i    = input.int(14,  "ATR 周期",                    minval=2,   group=grpMA)
+showMA      = input.bool(true, "显示三条 EMA 均线",          group=grpMA)
+
+// 周期级别影响均线长度（短周期可保留 20/60/144；长周期可考虑 21/55/144 等更鲁棒的组合）
+maFastLen = useCustomParams ? maFastLen_i : 20
+maMidLen  = useCustomParams ? maMidLen_i  : 60
+maSlowLen = useCustomParams ? maSlowLen_i : 144
+atrLen    = useCustomParams ? atrLen_i    : 14
+
+maFast = ta.ema(close, maFastLen)
+maMid  = ta.ema(close, maMidLen)
+maSlow = ta.ema(close, maSlowLen)
+atr    = ta.atr(atrLen)
+
+plot(showMA ? maFast : na, "EMA20",  color=color.new(color.yellow, 0), linewidth=2)
+plot(showMA ? maMid  : na, "EMA60",  color=color.new(color.orange, 0), linewidth=1)
+plot(showMA ? maSlow : na, "EMA144", color=color.new(color.fuchsia, 0), linewidth=1)
+
+// =============================================================================
+// 3. 波段点
+// =============================================================================
+grpSW = "④ 波段点"
+swingLeft_i  = input.int(3, "波段点左侧 K 线数",  minval=1, group=grpSW)
+swingRight_i = input.int(3, "波段点右侧 K 线数",  minval=1, group=grpSW)
+swingLeft  = useCustomParams ? swingLeft_i  : (effTf == "15m" or effTf == "30m" ? 3 : 4)
+swingRight = useCustomParams ? swingRight_i : (effTf == "15m" or effTf == "30m" ? 3 : 4)
+
+pivH = ta.pivothigh(high, swingLeft, swingRight)
+pivL = ta.pivotlow(low,  swingLeft, swingRight)
+
+var array<float> shPrice = array.new<float>()
+var array<float> slPrice = array.new<float>()
+maxSwings = 40
+if not na(pivH)
+    array.push(shPrice, pivH)
+    if array.size(shPrice) > maxSwings
+        array.shift(shPrice)
+if not na(pivL)
+    array.push(slPrice, pivL)
+    if array.size(slPrice) > maxSwings
+        array.shift(slPrice)
+
+// =============================================================================
+// 4. HTF 共振（高周期 EMA20 同向）
+// =============================================================================
+grpHTF = "⑤ HTF 多周期共振"
+enHTF_i = input.bool(true, "启用 HTF 共振过滤", group=grpHTF)
+htfTF_i = input.timeframe("", "HTF 周期（留空=自动按当前周期推一档）",
+     group=grpHTF)
+
+// 自动 HTF：当前周期 → HTF 推一档
+autoHTF = effTf == "15m" ? "60"
+     : effTf == "30m"   ? "240"
+     : effTf == "1H"    ? "240"
+     : effTf == "4H"    ? "D"
+     : "W"
+
+enHTF = useCustomParams ? enHTF_i : true
+htfTF = useCustomParams ? (htfTF_i == "" ? autoHTF : htfTF_i)
+     : (assetPreset == "GOLD" and (effTf == "1H" or effTf == "30m") ? "D" : autoHTF)
+
+htfMA20    = request.security(syminfo.tickerid, htfTF, ta.ema(close, 20),    lookahead=barmerge.lookahead_off)
+htfMA20Pre = request.security(syminfo.tickerid, htfTF, ta.ema(close, 20)[1], lookahead=barmerge.lookahead_off)
+htfClose   = request.security(syminfo.tickerid, htfTF, close,                lookahead=barmerge.lookahead_off)
+htfUp = not na(htfMA20) and not na(htfMA20Pre) and htfMA20 >= htfMA20Pre and htfClose >= htfMA20
+htfDn = not na(htfMA20) and not na(htfMA20Pre) and htfMA20 <= htfMA20Pre and htfClose <= htfMA20
+
+// =============================================================================
+// 5. EMA 推动理论 · 多/空头排列检测
+// -----------------------------------------------------------------------------
+//  推动理论核心要素：
+//      A) 排列正确：多头 EMA20 > EMA60 > EMA144；空头反之
+//      B) 扇形发散：相邻均线间距 ≥ minMASpreadATR × ATR（防止均线粘合的"伪趋势"）
+//      C) 斜率确认：EMA20 近 N 根斜率方向一致
+//      D) 推动未失效：EMA20 / EMA60 在最近 N 根没有交叉
+// =============================================================================
+grpPush = "⑥ EMA 推动理论"
+useStackOrder_i   = input.bool(true,  "⭐⭐⭐ 要求三均线多/空头排列",     group=grpPush)
+minMASpreadATR_i  = input.float(0.10, "⭐⭐⭐ 相邻均线间距 ≥ N × ATR（扇形发散）",
+     minval=0.0, step=0.05, group=grpPush)
+slopeLen_i        = input.int(10,     "⭐⭐ EMA20 斜率观察根数",          minval=3, group=grpPush)
+minSlopePct_i     = input.float(0.0008,"⭐⭐ EMA20 斜率阈值（百分比）",    minval=0.0, step=0.0001, group=grpPush)
+noXoverBars_i     = input.int(20,     "⭐⭐ 最近 N 根 EMA20/EMA60 不可交叉",
+     minval=3, maxval=100, group=grpPush)
+priceVsMA60_i     = input.bool(true,  "⭐⭐⭐ 多头需 close>EMA60、空头需 close<EMA60",
+     group=grpPush)
+
+useStackOrder  = useCustomParams ? useStackOrder_i  : true
+minMASpreadATR = useCustomParams ? minMASpreadATR_i : (effTf == "15m" or effTf == "30m" ? 0.08 : 0.12)
+slopeLen       = useCustomParams ? slopeLen_i       : 10
+minSlopePct    = useCustomParams ? minSlopePct_i    : (effTf == "15m" ? 0.0005 : effTf == "30m" ? 0.0006 : 0.0008)
+noXoverBars    = useCustomParams ? noXoverBars_i    : (effTf == "15m" or effTf == "30m" ? 15 : 20)
+priceVsMA60    = useCustomParams ? priceVsMA60_i    : true
+
+// EMA 排列
+stackUp   = maFast > maMid and maMid > maSlow
+stackDown = maFast < maMid and maMid < maSlow
+
+// EMA 间距 = 相邻两条均线之差，应 >= minMASpreadATR × ATR
+spread20_60  = math.abs(maFast - maMid)
+spread60_144 = math.abs(maMid - maSlow)
+spreadOK     = spread20_60 >= atr * minMASpreadATR and spread60_144 >= atr * minMASpreadATR
+
+// 斜率
+ema20Slope  = nz(maFast - maFast[slopeLen]) / nz(maFast[slopeLen], 1)
+slopeUpOK   = ema20Slope >=  minSlopePct
+slopeDnOK   = ema20Slope <= -minSlopePct
+
+// 最近 N 根 EMA20 / EMA60 是否交叉
+xoverRecent = false
+for i = 1 to noXoverBars
+    if (maFast[i] - maMid[i]) * (maFast[i+1] - maMid[i+1]) < 0
+        xoverRecent := true
+        break
+noRecentXover = not xoverRecent
+
+// 推动确认
+pushUpOK   = (not useStackOrder or stackUp)   and spreadOK and slopeUpOK and noRecentXover and (not priceVsMA60 or close > maMid)
+pushDnOK   = (not useStackOrder or stackDown) and spreadOK and slopeDnOK and noRecentXover and (not priceVsMA60 or close < maMid)
+
+// =============================================================================
+// 5b. EMA Vegas 隧道理论（可选 · 默认仅在 4H/D/W 启用）
+// -----------------------------------------------------------------------------
+//  经典 Vegas 隧道：EMA 144/169 形成内层"快速隧道"，EMA 288/338 形成外层"慢速隧道"
+//      ① 价格在两层隧道之上 = 多头大趋势确认
+//      ② 内层隧道在外层隧道之上 = 多头排列
+//      ③ 价格触及隧道反弹 = 高质量回撤位
+//
+//  原版 Vegas 为周线设计，但提供 3 套预设以适配不同周期：
+//      经典(D/W)：144/169 + 288/338
+//      中周期(4H)：55/89 + 144/169
+//      短周期(1H/30m)：21/34 + 55/89
+//      自定义
+// =============================================================================
+grpVegas = "⑥b EMA Vegas 隧道（可选）"
+useVegas_i      = input.bool(false, "启用 Vegas 隧道过滤（默认仅 4H/D/W 推荐）",
+     tooltip="经典 Vegas 隧道(EMA144/169 + EMA288/338)在长周期(D/W)上效果最佳。" +
+             "1H 以下周期推荐使用 短周期 Vegas 模式或保持关闭。", group=grpVegas)
+vegasMode_i     = input.string("Auto", "Vegas 模式",
+     options=["Auto","经典(144/169+288/338)","中周期(55/89+144/169)","短周期(21/34+55/89)","Custom"],
+     tooltip="Auto = 按当前周期自动选择：D/W 用经典；4H 用中周期；1H/30m 用短周期；15m 强烈建议关闭。",
+     group=grpVegas)
+vegasInner1_i   = input.int(144, "Vegas 内层快线（Custom）", minval=5,  group=grpVegas)
+vegasInner2_i   = input.int(169, "Vegas 内层慢线（Custom）", minval=5,  group=grpVegas)
+vegasOuter1_i   = input.int(288, "Vegas 外层快线（Custom）", minval=10, group=grpVegas)
+vegasOuter2_i   = input.int(338, "Vegas 外层慢线（Custom）", minval=10, group=grpVegas)
+showVegas       = input.bool(false, "显示 Vegas 隧道（4 条线 + 半透填充）", group=grpVegas)
+
+useVegas = useCustomParams ? useVegas_i : (effTf == "4H" or effTf == "D" or effTf == "W" ? false : false)
+// 默认关闭（避免短周期上误用），用户决定是否打开
+
+// 自动选择 Vegas 长度组合
+vegasMode = useCustomParams ? vegasMode_i
+     : (effTf == "D" or effTf == "W" ? "经典(144/169+288/338)"
+        : effTf == "4H" ? "中周期(55/89+144/169)"
+        : "短周期(21/34+55/89)")
+
+vegasInner1 = vegasMode == "经典(144/169+288/338)" ? 144
+     : vegasMode == "中周期(55/89+144/169)" ? 55
+     : vegasMode == "短周期(21/34+55/89)" ? 21
+     : vegasMode == "Auto" ? 144
+     : vegasInner1_i
+vegasInner2 = vegasMode == "经典(144/169+288/338)" ? 169
+     : vegasMode == "中周期(55/89+144/169)" ? 89
+     : vegasMode == "短周期(21/34+55/89)" ? 34
+     : vegasMode == "Auto" ? 169
+     : vegasInner2_i
+vegasOuter1 = vegasMode == "经典(144/169+288/338)" ? 288
+     : vegasMode == "中周期(55/89+144/169)" ? 144
+     : vegasMode == "短周期(21/34+55/89)" ? 55
+     : vegasMode == "Auto" ? 288
+     : vegasOuter1_i
+vegasOuter2 = vegasMode == "经典(144/169+288/338)" ? 338
+     : vegasMode == "中周期(55/89+144/169)" ? 169
+     : vegasMode == "短周期(21/34+55/89)" ? 89
+     : vegasMode == "Auto" ? 338
+     : vegasOuter2_i
+
+vegasI1 = ta.ema(close, vegasInner1)
+vegasI2 = ta.ema(close, vegasInner2)
+vegasO1 = ta.ema(close, vegasOuter1)
+vegasO2 = ta.ema(close, vegasOuter2)
+vegasInnerMid = (vegasI1 + vegasI2) / 2
+vegasOuterMid = (vegasO1 + vegasO2) / 2
+
+// Vegas 多头：close > 内层 > 外层；空头反之
+vegasUp   = close > vegasInnerMid and vegasInnerMid > vegasOuterMid
+vegasDn   = close < vegasInnerMid and vegasInnerMid < vegasOuterMid
+vegasOKLong  = not useVegas or vegasUp
+vegasOKShort = not useVegas or vegasDn
+
+pVegasI1 = plot(showVegas ? vegasI1 : na, "Vegas 内层快线", color=color.new(color.aqua,   30), linewidth=1)
+pVegasI2 = plot(showVegas ? vegasI2 : na, "Vegas 内层慢线", color=color.new(color.aqua,   30), linewidth=1)
+pVegasO1 = plot(showVegas ? vegasO1 : na, "Vegas 外层快线", color=color.new(color.purple, 30), linewidth=1)
+pVegasO2 = plot(showVegas ? vegasO2 : na, "Vegas 外层慢线", color=color.new(color.purple, 30), linewidth=1)
+fill(pVegasI1, pVegasI2, color = showVegas ? color.new(color.aqua,   88) : na, title="Vegas 内层填充")
+fill(pVegasO1, pVegasO2, color = showVegas ? color.new(color.purple, 88) : na, title="Vegas 外层填充")
+
+// =============================================================================
+// 6. 回撤检测
+// -----------------------------------------------------------------------------
+//  回撤定义：最近 N 根 K 线内出现过 low ≤ EMA20（多头）或 high ≥ EMA20（空头），
+//      且回撤期间没有击穿 EMA60（防止破位）
+//  入场触发：本根 close 重新站回 EMA20 之上（多头），且本根出现看多 PA。
+// =============================================================================
+grpPB = "⑦ 回撤检测"
+pullbackLook_i      = input.int(8,   "⭐⭐⭐ 回撤观察 N 根",                minval=3, maxval=30, group=grpPB)
+maxBreakMA60_i      = input.float(0.30, "⭐⭐ 回撤最深允许触及 EMA60 但收盘不破超过 N × ATR",
+     minval=0.0, step=0.05, group=grpPB)
+requireReclaimMA20_i= input.bool(true,  "⭐⭐⭐ 入场 K 线 close 必须站回 EMA20",
+     group=grpPB)
+requireDeepEnough_i = input.bool(true,  "⭐⭐ 要求回撤至少触及 EMA20",      group=grpPB)
+maxPullbackATR_i    = input.float(2.5,  "⭐ 回撤幅度上限（本次回撤 ≤ N × ATR，防深 V）",
+     minval=0.5, step=0.1, group=grpPB)
+
+pullbackLook       = useCustomParams ? pullbackLook_i       : (effTf == "15m" ? 6 : effTf == "30m" ? 8 : effTf == "1H" ? 10 : effTf == "4H" ? 12 : 8)
+maxBreakMA60       = useCustomParams ? maxBreakMA60_i       : 0.30
+requireReclaimMA20 = useCustomParams ? requireReclaimMA20_i : true
+requireDeepEnough  = useCustomParams ? requireDeepEnough_i  : true
+maxPullbackATR     = useCustomParams ? maxPullbackATR_i     : (effTf == "4H" or effTf == "D" ? 3.5 : 2.5)
+
+// 多头回撤：最近 pullbackLook 根曾出现 low <= EMA20
+f_touchedMA20Low(look) =>
+    found = false
+    for i = 1 to look
+        if low[i] <= maFast[i]
+            found := true
+            break
+    found
+f_touchedMA20High(look) =>
+    found = false
+    for i = 1 to look
+        if high[i] >= maFast[i]
+            found := true
+            break
+    found
+
+touchedMA20L = f_touchedMA20Low(pullbackLook)
+touchedMA20H = f_touchedMA20High(pullbackLook)
+
+// 回撤期间收盘是否击穿 EMA60（多头）/ 收盘是否站上 EMA60（空头）
+f_breakMA60Long(look) =>
+    bad = false
+    for i = 1 to look
+        if close[i] < maMid[i] - atr[i] * maxBreakMA60
+            bad := true
+            break
+    bad
+f_breakMA60Short(look) =>
+    bad = false
+    for i = 1 to look
+        if close[i] > maMid[i] + atr[i] * maxBreakMA60
+            bad := true
+            break
+    bad
+
+ma60IntactL = not f_breakMA60Long(pullbackLook)
+ma60IntactS = not f_breakMA60Short(pullbackLook)
+
+// 回撤幅度
+f_pullbackDepthLong(look) =>
+    hi = high[1]
+    lo = low[1]
+    for i = 2 to look
+        hi := math.max(hi, high[i])
+        lo := math.min(lo, low[i])
+    hi - lo
+pullbackDepth   = f_pullbackDepthLong(pullbackLook)
+pullbackDepthOK = pullbackDepth <= atr * maxPullbackATR
+
+// 深度足够（至少触及 EMA20）
+deepEnoughL = not requireDeepEnough or touchedMA20L
+deepEnoughS = not requireDeepEnough or touchedMA20H
+
+// 收盘重新站回 / 站下 EMA20
+reclaimL = not requireReclaimMA20 or close > maFast
+reclaimS = not requireReclaimMA20 or close < maFast
+
+pullbackOKL = touchedMA20L and ma60IntactL and pullbackDepthOK and deepEnoughL and reclaimL
+pullbackOKS = touchedMA20H and ma60IntactS and pullbackDepthOK and deepEnoughS and reclaimS
+
+// =============================================================================
+// 7. PA 反转信号（看多/看空形态识别）
+// =============================================================================
+grpPA = "⑧ PA 反转信号"
+useEngulf_i      = input.bool(true,  "⭐⭐ 启用吞没线",          group=grpPA)
+useHammer_i      = input.bool(true,  "⭐⭐ 启用锤子 / 射击之星",  group=grpPA)
+useTwoBar_i      = input.bool(true,  "⭐ 启用双棒反转",          group=grpPA)
+minBodyForPA_i   = input.float(0.40, "PA K 线 body/range 下限",  minval=0.2, step=0.05, group=grpPA)
+
+useEngulf    = useCustomParams ? useEngulf_i    : true
+useHammer    = useCustomParams ? useHammer_i    : true
+useTwoBar    = useCustomParams ? useTwoBar_i    : (effTf == "1H" or effTf == "4H" or effTf == "D" ? true : false)
+minBodyForPA = useCustomParams ? minBodyForPA_i : 0.40
+
+rng       = high - low
+bodyAbs   = math.abs(close - open)
+upShadow  = high - math.max(open, close)
+dnShadow  = math.min(open, close) - low
+
+// 吞没
+bullEngulf = useEngulf and close[1] < open[1] and close > open
+     and close >= open[1] and open <= close[1]
+     and bodyAbs >= bodyAbs[1] * 0.9
+     and rng > 0 and bodyAbs / rng >= minBodyForPA
+bearEngulf = useEngulf and close[1] > open[1] and close < open
+     and close <= open[1] and open >= close[1]
+     and bodyAbs >= bodyAbs[1] * 0.9
+     and rng > 0 and bodyAbs / rng >= minBodyForPA
+
+// 锤子（长下影） / 射击之星（长上影）
+hammer       = useHammer and rng > 0 and dnShadow >= rng * 0.55 and bodyAbs <= rng * 0.40 and close >= open
+shootingStar = useHammer and rng > 0 and upShadow >= rng * 0.55 and bodyAbs <= rng * 0.40 and close <= open
+
+// 双棒反转
+bullTwoBar = useTwoBar and close[1] < open[1] and close > open and close > open[1]
+     and bodyAbs[1] > (high[1] - low[1]) * 0.5
+     and rng > 0 and bodyAbs / rng >= minBodyForPA
+bearTwoBar = useTwoBar and close[1] > open[1] and close < open and close < open[1]
+     and bodyAbs[1] > (high[1] - low[1]) * 0.5
+     and rng > 0 and bodyAbs / rng >= minBodyForPA
+
+paBull = bullEngulf or hammer       or bullTwoBar
+paBear = bearEngulf or shootingStar or bearTwoBar
+
+// PA 类型描述
+paBullName = bullEngulf ? "看多吞没" : hammer ? "锤子线" : bullTwoBar ? "双棒看多反转" : "—"
+paBearName = bearEngulf ? "看空吞没" : shootingStar ? "射击之星" : bearTwoBar ? "双棒看空反转" : "—"
+
+// =============================================================================
+// 8. RSI 健康回调过滤
+// -----------------------------------------------------------------------------
+//  顺势回撤的"理想 RSI"在中性区（多头 35~65、空头 35~65），过强或过弱说明
+//  ① 太强：还没有真正回撤，是在追高；
+//  ② 太弱：动能丢失，趋势可能已经反转。
+// =============================================================================
+grpRSI = "⑨ RSI 健康回调"
+useRSI_i        = input.bool(true,  "启用 RSI 健康区过滤", group=grpRSI)
+rsiLen          = input.int(14,     "RSI 周期", minval=2, group=grpRSI)
+rsiMinLong_i    = input.float(40,   "⭐⭐ 多头 RSI 下限",   minval=0, maxval=100, group=grpRSI)
+rsiMaxLong_i    = input.float(70,   "⭐⭐ 多头 RSI 上限（防超买追高）", minval=0, maxval=100, group=grpRSI)
+rsiMinShort_i   = input.float(30,   "⭐⭐ 空头 RSI 下限（防超卖追空）", minval=0, maxval=100, group=grpRSI)
+rsiMaxShort_i   = input.float(60,   "⭐⭐ 空头 RSI 上限",   minval=0, maxval=100, group=grpRSI)
+
+useRSI       = useCustomParams ? useRSI_i      : true
+rsiMinLong   = useCustomParams ? rsiMinLong_i  : 40
+rsiMaxLong   = useCustomParams ? rsiMaxLong_i  : (effTf == "15m" or effTf == "30m" ? 68 : 70)
+rsiMinShort  = useCustomParams ? rsiMinShort_i : (effTf == "15m" or effTf == "30m" ? 32 : 30)
+rsiMaxShort  = useCustomParams ? rsiMaxShort_i : 60
+
+rsi        = ta.rsi(close, rsiLen)
+rsiOKLong  = not useRSI or (rsi >= rsiMinLong  and rsi <= rsiMaxLong)
+rsiOKShort = not useRSI or (rsi >= rsiMinShort and rsi <= rsiMaxShort)
+
+// =============================================================================
+// 9. 信号冷却
+// =============================================================================
+grpCool = "⑩ 信号冷却"
+minBarsBetween_i = input.int(10, "两次同向信号最少间隔 N 根", minval=0, group=grpCool)
+minBarsBetween   = useCustomParams ? minBarsBetween_i : (effTf == "15m" ? 6 : effTf == "30m" ? 8 : effTf == "1H" ? 12 : 8)
+
+var int lastLongBar  = -100000
+var int lastShortBar = -100000
+longGate  = bar_index - lastLongBar  >= minBarsBetween
+shortGate = bar_index - lastShortBar >= minBarsBetween
+
+// =============================================================================
+// 10. 综合入场判定
+// =============================================================================
+pullbackLongRaw  = pushUpOK and pullbackOKL and paBull and rsiOKLong and vegasOKLong
+pullbackShortRaw = pushDnOK and pullbackOKS and paBear and rsiOKShort and vegasOKShort
+
+// HTF 共振
+htfOKLong  = not enHTF or htfUp
+htfOKShort = not enHTF or htfDn
+
+pullbackLong  = allowLong  and pullbackLongRaw  and htfOKLong  and longGate
+pullbackShort = allowShort and pullbackShortRaw and htfOKShort and shortGate
+
+// =============================================================================
+// 11. 风控（SL / TP）
+// =============================================================================
+grpRisk = "⑪ 风控（SL / TP）"
+slLookback_i = input.int(3,    "SL 参考最近 N 根极值", minval=1, maxval=10, group=grpRisk)
+slBufATR_i   = input.float(0.30, "SL 在参考极值外再扩 N × ATR", minval=0.0, step=0.05, group=grpRisk)
+maxSLATR_i   = input.float(2.0,  "⭐⭐ SL 距入场最大 N × ATR（硬上限）", minval=0.5, step=0.1, group=grpRisk)
+rr1_i        = input.float(1.5,  "TP1 = N × R", minval=0.5, step=0.1, group=grpRisk)
+rr2_i        = input.float(2.5,  "TP2 = N × R", minval=0.5, step=0.1, group=grpRisk)
+useEMASL_i   = input.bool(true,  "辅助：SL 不可超过 EMA60（远端）", group=grpRisk)
+
+slLookback = useCustomParams ? slLookback_i : 3
+slBufATR   = useCustomParams ? slBufATR_i   : 0.30
+maxSLATR   = useCustomParams ? maxSLATR_i   : (effTf == "4H" or effTf == "D" ? 2.5 : 2.0)
+rr1        = useCustomParams ? rr1_i        : 1.5
+rr2        = useCustomParams ? rr2_i        : (assetPreset == "GOLD" ? 3.0 : 2.5)
+useEMASL   = useCustomParams ? useEMASL_i   : true
+
+f_recentLow(n) =>
+    v = low
+    if n >= 2
+        for i = 1 to n - 1
+            v := math.min(v, nz(low[i],  v))
+    v
+f_recentHigh(n) =>
+    v = high
+    if n >= 2
+        for i = 1 to n - 1
+            v := math.max(v, nz(high[i], v))
+    v
+
+f_calc(isLong) =>
+    e   = close
+    sl  = 0.0
+    tp1 = 0.0
+    tp2 = 0.0
+    if isLong
+        baseSL = f_recentLow(slLookback) - atr * slBufATR
+        // EMA60 远端约束：SL 不应超过 EMA60 - 0.5*ATR（避免 SL 太远）
+        slMin  = e - atr * maxSLATR
+        slEMA  = useEMASL ? math.min(maMid - atr * 0.5, e - atr * 0.5) : -1e10
+        sl := math.max(math.max(baseSL, slMin), slEMA)
+        risk = e - sl
+        tp1 := e + risk * rr1
+        tp2 := e + risk * rr2
+    else
+        baseSL = f_recentHigh(slLookback) + atr * slBufATR
+        slMax  = e + atr * maxSLATR
+        slEMA  = useEMASL ? math.max(maMid + atr * 0.5, e + atr * 0.5) : 1e10
+        sl := math.min(math.min(baseSL, slMax), slEMA)
+        risk = sl - e
+        tp1 := e - risk * rr1
+        tp2 := e - risk * rr2
+    [e, sl, tp1, tp2]
+
+// =============================================================================
+// 12. 显示设置
+// =============================================================================
+grpView = "⑫ 显示设置"
+showSignals        = input.bool(true, "显示三角箭头 BUY / SELL",  group=grpView)
+maxRecentTriangles = input.int(30,    "最多保留最近 N 个三角箭头", minval=1, maxval=200, group=grpView)
+showSLTP           = input.bool(true, "显示 SL / TP 水平线",       group=grpView)
+maxRecentSLTP      = input.int(3,     "保留最近 N 笔 SL/TP",       minval=1, maxval=20, group=grpView)
+sltpRightBars      = input.int(15,    "SL/TP 线向右延伸 N 根",     minval=3, maxval=50, group=grpView)
+showPanel          = input.bool(true, "显示右上角信息面板",         group=grpView)
+showStats          = input.bool(true, "面板显示历史胜率统计",       group=grpView)
+maxHoldBars_i      = input.int(80,    "单笔信号最长等待 N 根 K 线（超时判未知）", minval=10, maxval=1000, group=grpView)
+maxHoldBars        = useCustomParams ? maxHoldBars_i : (effTf == "15m" ? 60 : effTf == "30m" ? 80 : effTf == "1H" ? 100 : effTf == "4H" ? 60 : 40)
+tieBreakSL         = input.bool(true, "同根同时触 SL/TP 时按 SL 优先", group=grpView)
+
+// =============================================================================
+// 13. 信号可视化 + 结果追踪
+// =============================================================================
+f_statusIcon(st) =>
+    r = "⏳ 进行中（暂未触及 SL / TP）"
+    if st == 1
+        r := "✅ 成功（触及 TP1）"
+    else if st == 2
+        r := "✅ 成功（触及 TP2）"
+    else if st == 3
+        r := "❌ 失败（触及 SL）"
+    else if st == 4
+        r := "⚠️ 未知（超时，" + str.tostring(maxHoldBars) + " 根内未触发）"
+    r
+
+// 把"实际值 vs 门槛 → 是否通过"格式化为单行
+f_chk(label, actual, threshold, op, pass) =>
+    sym = pass ? "✓" : "✗"
+    sym + " " + label + "=" + actual + " " + op + " " + threshold
+
+f_basis(isLong) =>
+    paName = isLong ? paBullName : paBearName
+    sp1 = spread20_60  / atr
+    sp2 = spread60_144 / atr
+
+    // 各项检查
+    chkPA     = f_chk("PA", paName, "(吞没/锤子/双棒)", "属于", paName != "—")
+    chkOrder  = f_chk("EMA排列",
+         isLong ? "20>60>144" : "20<60<144",
+         isLong ? "多头排列" : "空头排列",
+         "需要",
+         isLong ? stackUp : stackDown)
+    chkSpread = f_chk("MA间距",
+         str.tostring(sp1, "0.00") + "/" + str.tostring(sp2, "0.00") + "ATR",
+         str.tostring(minMASpreadATR, "0.00") + "ATR",
+         "≥",
+         spreadOK)
+    chkSlope  = f_chk("EMA20斜率",
+         str.tostring(ema20Slope * 100, "0.000") + "%",
+         str.tostring(minSlopePct * 100, "0.000") + "%",
+         isLong ? "≥" : "≤-",
+         isLong ? slopeUpOK : slopeDnOK)
+    chkXover  = f_chk("近" + str.tostring(noXoverBars) + "根EMA20/60交叉",
+         xoverRecent ? "有" : "无",
+         "无",
+         "需要",
+         noRecentXover)
+    chkVsMA60 = f_chk("close对EMA60",
+         str.tostring(close, format.mintick),
+         str.tostring(maMid, format.mintick),
+         isLong ? ">" : "<",
+         priceVsMA60 ? (isLong ? close > maMid : close < maMid) : true)
+    chkPB     = f_chk("最近" + str.tostring(pullbackLook) + "根触及EMA20",
+         (isLong ? touchedMA20L : touchedMA20H) ? "已触" : "未触",
+         "已触",
+         "需要",
+         isLong ? touchedMA20L : touchedMA20H)
+    chkMA60   = f_chk("回撤期间未破EMA60",
+         (isLong ? ma60IntactL : ma60IntactS) ? "未破" : "已破",
+         "未破超" + str.tostring(maxBreakMA60, "0.00") + "ATR",
+         "需要",
+         isLong ? ma60IntactL : ma60IntactS)
+    chkRecl   = f_chk("收盘站回EMA20",
+         str.tostring(close, format.mintick),
+         str.tostring(maFast, format.mintick),
+         isLong ? ">" : "<",
+         requireReclaimMA20 ? (isLong ? reclaimL : reclaimS) : true)
+    chkDepth  = f_chk("回撤幅度",
+         str.tostring(pullbackDepth / atr, "0.00") + "ATR",
+         str.tostring(maxPullbackATR, "0.00") + "ATR",
+         "≤",
+         pullbackDepthOK)
+    chkRSI    = f_chk("RSI",
+         str.tostring(rsi, "0.0"),
+         isLong ? str.tostring(rsiMinLong, "0") + "~" + str.tostring(rsiMaxLong, "0")
+                : str.tostring(rsiMinShort, "0") + "~" + str.tostring(rsiMaxShort, "0"),
+         "∈",
+         isLong ? rsiOKLong : rsiOKShort)
+    chkHTF    = enHTF ? f_chk("HTF " + htfTF,
+         (isLong ? htfUp : htfDn) ? "同向" : "未对齐",
+         "同向",
+         "需要",
+         isLong ? htfUp : htfDn) : "·  HTF=未启用"
+    chkVegas  = useVegas ? f_chk("Vegas(" + vegasMode + ")",
+         (isLong ? vegasUp : vegasDn) ? "同向" : "未对齐",
+         "同向",
+         "需要",
+         isLong ? vegasUp : vegasDn) : "·  Vegas=未启用"
+
+    // 多行排版（依据描述详细化）
+    (
+        "▸ " + chkPA     + "\n" +
+        "▸ " + chkOrder  + "\n" +
+        "▸ " + chkSpread + "\n" +
+        "▸ " + chkSlope  + "\n" +
+        "▸ " + chkXover  + "\n" +
+        "▸ " + chkVsMA60 + "\n" +
+        "▸ " + chkPB     + "\n" +
+        "▸ " + chkMA60   + "\n" +
+        "▸ " + chkRecl   + "\n" +
+        "▸ " + chkDepth  + "\n" +
+        "▸ " + chkRSI    + "\n" +
+        "▸ " + chkHTF    + "\n" +
+        "▸ " + chkVegas  + "\n" +
+        "ATR=" + str.tostring(atr, format.mintick)
+    )
+
+f_buildTip(sigNm, basis, timeStr, entry, sl, tp1, tp2, status, exitPx, pnlPct, rMult, holdBars) =>
+    pctFmt = "0.00"
+    resLine = f_statusIcon(status)
+    if status != 0 and not na(exitPx)
+        resLine := resLine + "\n退出价=" + str.tostring(exitPx, format.mintick)
+             + " | 盈亏=" + str.tostring(pnlPct, pctFmt) + "%"
+             + " | R=" + str.tostring(rMult, "0.00")
+             + " | 持仓=" + str.tostring(holdBars) + " 根"
+    (
+        "【信号】 " + sigNm + "\n" +
+        "时间：" + timeStr + "\n" +
+        "—————— 入场依据（每项 ✓/✗ + 实际值 vs 门槛）——————\n" +
+        basis + "\n" +
+        "—————— 点位 ——————\n" +
+        "入场：" + str.tostring(entry, format.mintick) + "\n" +
+        "止损：" + str.tostring(sl,    format.mintick) + "  (距入场 " + str.tostring(math.abs(entry-sl)/atr, "0.00") + "ATR)\n" +
+        "止盈1：" + str.tostring(tp1,  format.mintick) + "  (1.5R)\n" +
+        "止盈2：" + str.tostring(tp2,  format.mintick) + "\n" +
+        "—————— 结果 ——————\n" +
+        resLine
+    )
+
+// 追踪数组
+var array<label>  trkLabel    = array.new<label>()
+var array<int>    trkStatus   = array.new<int>()
+var array<bool>   trkIsLong   = array.new<bool>()
+var array<float>  trkEntry    = array.new<float>()
+var array<float>  trkSL       = array.new<float>()
+var array<float>  trkTP1      = array.new<float>()
+var array<float>  trkTP2      = array.new<float>()
+var array<int>    trkBarStart = array.new<int>()
+var array<float>  trkExitPx   = array.new<float>()
+var array<int>    trkHoldBars = array.new<int>()
+var array<string> trkSigNm    = array.new<string>()
+var array<string> trkBasis    = array.new<string>()
+var array<string> trkTimeStr  = array.new<string>()
+
+var array<line> sltpLines   = array.new<line>()
+var array<int>  sltpLineCnt = array.new<int>()
+
+// 最近一次信号镜像
+var string lastSigNm    = string(na)
+var string lastBasis    = string(na)
+var string lastTimeStr  = string(na)
+var float  lastEntry    = float(na)
+var float  lastSL       = float(na)
+var float  lastTP1      = float(na)
+var float  lastTP2      = float(na)
+var int    lastBarIdx   = int(na)
+var bool   lastIsLong   = bool(na)
+
+var int cntWin     = 0
+var int cntLoss    = 0
+var int cntExpired = 0
+
+f_refreshTooltip(i) =>
+    if i >= 0 and i < array.size(trkLabel)
+        lbl      = array.get(trkLabel,    i)
+        sigNm    = array.get(trkSigNm,    i)
+        basis    = array.get(trkBasis,    i)
+        timeStr  = array.get(trkTimeStr,  i)
+        entry    = array.get(trkEntry,    i)
+        sl       = array.get(trkSL,       i)
+        tp1      = array.get(trkTP1,      i)
+        tp2      = array.get(trkTP2,      i)
+        st       = array.get(trkStatus,   i)
+        exitPx   = array.get(trkExitPx,   i)
+        holdBars = array.get(trkHoldBars, i)
+        isLong   = array.get(trkIsLong,   i)
+        pnlPct = 0.0
+        rMult  = 0.0
+        if st != 0 and not na(exitPx)
+            if isLong
+                pnlPct := (exitPx - entry) / entry * 100.0
+                rMult  := (exitPx - entry) / (entry - sl)
+            else
+                pnlPct := (entry - exitPx) / entry * 100.0
+                rMult  := (entry - exitPx) / (sl - entry)
+        tip = f_buildTip(sigNm, basis, timeStr, entry, sl, tp1, tp2, st, exitPx, pnlPct, rMult, holdBars)
+        label.set_tooltip(lbl, tip)
+
+// 检查所有未决信号是否触及 SL/TP/超时
+f_resolveOpen() =>
+    dW = 0
+    dL = 0
+    dE = 0
+    n  = array.size(trkLabel)
+    if n > 0
+        for i = 0 to n - 1
+            st = array.get(trkStatus, i)
+            if st == 0
+                isL  = array.get(trkIsLong,   i)
+                sl   = array.get(trkSL,       i)
+                tp1  = array.get(trkTP1,      i)
+                tp2  = array.get(trkTP2,      i)
+                bb   = array.get(trkBarStart, i)
+                hit1 = false
+                hit2 = false
+                hitS = false
+                if isL
+                    hit1 := high >= tp1
+                    hit2 := high >= tp2
+                    hitS := low  <= sl
+                else
+                    hit1 := low  <= tp1
+                    hit2 := low  <= tp2
+                    hitS := high >= sl
+                newSt = 0
+                ex    = float(na)
+                if tieBreakSL and hitS and (hit1 or hit2)
+                    newSt := 3
+                    ex    := sl
+                else if hit2
+                    newSt := 2
+                    ex    := tp2
+                else if hit1
+                    newSt := 1
+                    ex    := tp1
+                else if hitS
+                    newSt := 3
+                    ex    := sl
+                else if bar_index - bb >= maxHoldBars
+                    newSt := 4
+                    ex    := close
+                if newSt != 0
+                    array.set(trkStatus,   i, newSt)
+                    array.set(trkExitPx,   i, ex)
+                    array.set(trkHoldBars, i, bar_index - bb)
+                    f_refreshTooltip(i)
+                    if newSt == 1 or newSt == 2
+                        dW := dW + 1
+                    else if newSt == 3
+                        dL := dL + 1
+                    else
+                        dE := dE + 1
+    [dW, dL, dE]
+
+f_shrinkTracking() =>
+    dropped = 0
+    while array.size(trkLabel) > maxRecentTriangles
+        oldSt  = array.get(trkStatus, 0)
+        oldLbl = array.get(trkLabel,  0)
+        if not na(oldLbl)
+            label.delete(oldLbl)
+        array.shift(trkLabel)
+        array.shift(trkStatus)
+        array.shift(trkIsLong)
+        array.shift(trkEntry)
+        array.shift(trkSL)
+        array.shift(trkTP1)
+        array.shift(trkTP2)
+        array.shift(trkBarStart)
+        array.shift(trkExitPx)
+        array.shift(trkHoldBars)
+        array.shift(trkSigNm)
+        array.shift(trkBasis)
+        array.shift(trkTimeStr)
+        if oldSt == 0
+            dropped := dropped + 1
+    dropped
+
+f_cleanupOldSLTP() =>
+    while array.size(sltpLineCnt) > maxRecentSLTP
+        oldCnt = array.shift(sltpLineCnt)
+        for _k = 1 to oldCnt
+            if array.size(sltpLines) > 0
+                ln = array.shift(sltpLines)
+                if not na(ln)
+                    line.delete(ln)
+
+[_dW, _dL, _dE] = f_resolveOpen()
+cntWin     := cntWin     + _dW
+cntLoss    := cntLoss    + _dL
+cntExpired := cntExpired + _dE
+
+if (pullbackLong or pullbackShort) and showSignals
+    isLong = pullbackLong
+    [e, sl, tp1, tp2] = f_calc(isLong)
+    sigNm   = isLong ? "② 顺势回撤入场（多）" : "② 顺势回撤入场（空）"
+    basis   = f_basis(isLong)
+    timeStr = str.format_time(time, "yyyy-MM-dd HH:mm", syminfo.timezone)
+
+    lbl = label.new(bar_index, isLong ? low : high,
+         text    = isLong ? "BUY"  : "SELL",
+         style   = isLong ? label.style_triangleup : label.style_triangledown,
+         color   = isLong ? color.new(color.green, 0) : color.new(color.red, 0),
+         textcolor = color.white,
+         size    = size.small,
+         yloc    = isLong ? yloc.belowbar : yloc.abovebar,
+         tooltip = "")
+
+    array.push(trkLabel,    lbl)
+    array.push(trkStatus,   0)
+    array.push(trkIsLong,   isLong)
+    array.push(trkEntry,    e)
+    array.push(trkSL,       sl)
+    array.push(trkTP1,      tp1)
+    array.push(trkTP2,      tp2)
+    array.push(trkBarStart, bar_index)
+    array.push(trkExitPx,   float(na))
+    array.push(trkHoldBars, 0)
+    array.push(trkSigNm,    sigNm)
+    array.push(trkBasis,    basis)
+    array.push(trkTimeStr,  timeStr)
+    f_refreshTooltip(array.size(trkLabel) - 1)
+
+    lastSigNm   := sigNm
+    lastBasis   := basis
+    lastTimeStr := timeStr
+    lastEntry   := e
+    lastSL      := sl
+    lastTP1     := tp1
+    lastTP2     := tp2
+    lastBarIdx  := bar_index
+    lastIsLong  := isLong
+
+    _dropped = f_shrinkTracking()
+    cntExpired := cntExpired + _dropped
+
+    if showSLTP
+        xL  = bar_index
+        xR  = bar_index + sltpRightBars
+        lnSL  = line.new(xL, sl,  xR, sl,  color=color.new(color.red,   30), style=line.style_dashed, width=1)
+        lnTP1 = line.new(xL, tp1, xR, tp1, color=color.new(color.green, 30), style=line.style_solid,  width=1)
+        lnTP2 = line.new(xL, tp2, xR, tp2, color=color.new(color.teal,  30), style=line.style_solid,  width=2)
+        array.push(sltpLines, lnSL)
+        array.push(sltpLines, lnTP1)
+        array.push(sltpLines, lnTP2)
+        array.push(sltpLineCnt, 3)
+        f_cleanupOldSLTP()
+
+    if isLong
+        lastLongBar := bar_index
+    else
+        lastShortBar := bar_index
+
+// =============================================================================
+// 14. 信息面板（右上角，13 行黑底灰框）
+// =============================================================================
+var table infoTbl = table.new(position.top_right, 2, 13,
+     bgcolor      = color.new(color.black, 75),
+     border_color = color.new(color.gray, 60),
+     border_width = 1)
+
+f_row(r, k, v, col) =>
+    table.cell(infoTbl, 0, r, k, text_color=color.new(color.gray, 0), text_size=size.small)
+    table.cell(infoTbl, 1, r, v, text_color=col,                      text_size=size.small)
+
+if showPanel and barstate.islast
+    pushTxt = pushUpOK ? "多头推动 ▲" : pushDnOK ? "空头推动 ▼" : "推动失效 ─"
+    pushCol = pushUpOK ? color.lime : pushDnOK ? color.red : color.yellow
+    htfTxt   = enHTF ? (htfUp ? "HTF ▲ " + htfTF : htfDn ? "HTF ▼ " + htfTF : "HTF ─ " + htfTF) : "未启用"
+    htfCol   = enHTF ? (htfUp ? color.lime : htfDn ? color.red : color.yellow) : color.gray
+
+    modeTxt = useCustomParams ? (overridePreset ? "🔧 手动覆盖" : "⚙️ 自定义") : "📌 预设"
+    f_row(0, "品种 / 周期",  syminfo.ticker + " · " + timeframe.period + " · " + assetPreset + "/" + effTf + " (" + modeTxt + ")", color.white)
+    f_row(1, "EMA 推动",     pushTxt, pushCol)
+    f_row(2, "MA20 / MA60 / MA144",
+         str.tostring(maFast, format.mintick) + " / " + str.tostring(maMid, format.mintick) + " / " + str.tostring(maSlow, format.mintick), color.white)
+    f_row(3, "MA 间距 / ATR",
+         str.tostring(spread20_60 / atr, "0.00") + " / " + str.tostring(spread60_144 / atr, "0.00"),
+         spreadOK ? color.lime : color.orange)
+    f_row(4, "EMA20 斜率",
+         str.tostring(ema20Slope * 100, "0.000") + " %",
+         (slopeUpOK or slopeDnOK) ? color.lime : color.orange)
+    f_row(5, "RSI(" + str.tostring(rsiLen) + ") / ATR",
+         str.tostring(rsi, "0.0") + " / " + str.tostring(atr, format.mintick),
+         rsi >= 70 ? color.red : rsi <= 30 ? color.green : color.white)
+    f_row(6, "多周期共振",   htfTxt, htfCol)
+
+    fltParts = array.new<string>()
+    if not (pushUpOK or pushDnOK)
+        array.push(fltParts, "推动失效")
+    if not (touchedMA20L or touchedMA20H)
+        array.push(fltParts, "未触EMA20")
+    if not (ma60IntactL or ma60IntactS)
+        array.push(fltParts, "破EMA60")
+    if not (paBull or paBear)
+        array.push(fltParts, "无PA反转")
+    if not (rsiOKLong or rsiOKShort)
+        array.push(fltParts, "RSI越界")
+    if enHTF and not (htfUp or htfDn)
+        array.push(fltParts, "HTF横盘")
+    if useVegas and not (vegasUp or vegasDn)
+        array.push(fltParts, "Vegas未对齐")
+    fltText = array.size(fltParts) == 0 ? "✓ 全部通过" : "✗ " + array.join(fltParts, " / ")
+    fltCol  = array.size(fltParts) == 0 ? color.lime : color.orange
+    f_row(7, "过滤状态", fltText, fltCol)
+
+    curText = pullbackLong ? "🟢 ② 顺势回撤入场（多）"
+         : pullbackShort  ? "🔴 ② 顺势回撤入场（空）"
+         : "— 当前K线暂无信号 —"
+    curCol  = pullbackLong ? color.lime : pullbackShort ? color.red : color.gray
+    f_row(8, "当前K线信号", curText, curCol)
+
+    if na(lastBarIdx)
+        f_row(9,  "最近一次信号", "— 尚未出现任何信号 —", color.gray)
+        f_row(10, "入场/SL/TP1/TP2", "—", color.gray)
+        f_row(11, "信号结果",      "—", color.gray)
+    else
+        barsAgo = bar_index - lastBarIdx
+        sinceTxt = barsAgo == 0 ? "本根K线" : str.tostring(barsAgo) + " 根前"
+        recText = (lastIsLong ? "🟢 " : "🔴 ") + lastSigNm + "  ·  " + sinceTxt
+        recCol  = lastIsLong ? color.lime : color.red
+        f_row(9, "最近一次信号", recText, recCol)
+        f_row(10, "入场/SL/TP1/TP2",
+             str.tostring(lastEntry, format.mintick) + " / "
+             + str.tostring(lastSL,   format.mintick) + " / "
+             + str.tostring(lastTP1,  format.mintick) + " / "
+             + str.tostring(lastTP2,  format.mintick),
+             color.white)
+
+        idxLast = -1
+        szTk = array.size(trkLabel)
+        if szTk > 0
+            for i = szTk - 1 to 0
+                if array.get(trkBarStart, i) == lastBarIdx
+                    idxLast := i
+                    break
+        resText = "— 跟踪数据已清理 —"
+        resCol  = color.gray
+        if idxLast >= 0
+            st = array.get(trkStatus, idxLast)
+            if st == 0
+                resText := "⏳ 进行中（" + str.tostring(barsAgo) + " 根未触发 SL/TP）"
+                resCol  := color.yellow
+            else
+                exitPx  = array.get(trkExitPx, idxLast)
+                hold    = array.get(trkHoldBars, idxLast)
+                entry0  = array.get(trkEntry, idxLast)
+                sl0     = array.get(trkSL,    idxLast)
+                isL0    = array.get(trkIsLong, idxLast)
+                pnlPct  = entry0 != 0 ? (isL0 ? (exitPx - entry0) : (entry0 - exitPx)) / entry0 * 100 : 0.0
+                rMul    = math.abs(entry0 - sl0) > 0 ? (isL0 ? (exitPx - entry0) : (entry0 - exitPx)) / math.abs(entry0 - sl0) : 0.0
+                stTxt   = st == 1 ? "✅ 触及TP1" : st == 2 ? "✅ 触及TP2" : st == 3 ? "❌ 触及SL" : "⚠️ 超时"
+                resText := stTxt + "  " + str.tostring(pnlPct, "+#.##") + "%  " + str.tostring(rMul, "+#.##") + "R  (持仓 " + str.tostring(hold) + ")"
+                resCol  := (st == 1 or st == 2) ? color.lime : (st == 3 ? color.red : color.orange)
+        f_row(11, "信号结果", resText, resCol)
+
+    if showStats
+        openNow = 0
+        szT = array.size(trkStatus)
+        if szT > 0
+            for i = 0 to szT - 1
+                if array.get(trkStatus, i) == 0
+                    openNow := openNow + 1
+        winRate = cntWin + cntLoss > 0 ? cntWin * 100.0 / (cntWin + cntLoss) : 0.0
+        statText = (
+             "✅ " + str.tostring(cntWin)
+             + "  ❌ " + str.tostring(cntLoss)
+             + "  ⏳ " + str.tostring(openNow)
+             + "  ⚠️ " + str.tostring(cntExpired)
+             + "   胜率 " + (cntWin + cntLoss > 0 ? str.tostring(winRate, "#.#") + "%" : "—")
+             )
+        statCol = cntWin + cntLoss == 0 ? color.gray : (winRate >= 50 ? color.lime : color.red)
+        f_row(12, "胜率统计", statText, statCol)
+    else
+        f_row(12, "胜率统计", "— 已关闭 —", color.gray)
+
+// =============================================================================
+// 15. 警报
+// =============================================================================
+alertcondition(pullbackLong,  "TPI 顺势回撤入场（多）", "TPI 顺势回撤入场做多信号触发")
+alertcondition(pullbackShort, "TPI 顺势回撤入场（空）", "TPI 顺势回撤入场做空信号触发")
+
+if pullbackLong
+    alert("TPI 顺势回撤入场（多）- " + syminfo.ticker + " @ " + str.tostring(close, format.mintick), alert.freq_once_per_bar)
+if pullbackShort
+    alert("TPI 顺势回撤入场（空）- " + syminfo.ticker + " @ " + str.tostring(close, format.mintick), alert.freq_once_per_bar)

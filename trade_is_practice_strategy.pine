@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: MIT
+// =============================================================================
+//  《交易是一场修行》· 价格行为(PA)策略 —— 回测版 (Pine Script v6 Strategy)
+//
+//  这是 trade_is_practice.pine（指标版）对应的 **策略回测版**。
+//  用法：在 TradingView Pine 编辑器粘贴 → 保存 → 添加到图表 → 图表下方
+//       自动出现「Strategy Tester」面板，含净利润、胜率、最大回撤、
+//       夏普、Sortino、Profit Factor、连赢连亏、逐笔交易明细等 30+ 项。
+//
+//  与指标版的差异：
+//    1) 使用 strategy() 代替 indicator()，可享受原生回测能力；
+//    2) 不再手动画三角箭头/SL-TP 线/结果追踪面板（Strategy Tester 已提供）；
+//    3) 信号触发后调用 strategy.entry + strategy.exit，
+//       支持 TP1/TP2 分批（默认先平一半 TP1，剩余 TP2）；
+//    4) 可配置手续费(commission) / 滑点(slippage) / 初始资金 / 单笔风险%。
+//
+//  核心策略检测逻辑与指标版**完全一致**（11 个策略 + HTF 共振过滤）。
+//  各策略对应原书章节请参阅 README.md「策略章节对照表」。
+// =============================================================================
+//@version=6
+strategy("交易是一场修行 - PA策略回测",
+     shorttitle="PA-Strategy",
+     overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=10,
+     commission_type=strategy.commission.percent,
+     commission_value=0.05,
+     slippage=2,
+     pyramiding=0,
+     calc_on_order_fills=false,
+     calc_on_every_tick=false,
+     process_orders_on_close=true,
+     max_lines_count=500,
+     max_labels_count=500,
+     max_boxes_count=100)
+
+// =============================================================================
+// 0. 输入参数
+// =============================================================================
+grpMA    = "① 均线设置"
+grpSW    = "② 波段点与关键水平"
+grpStr   = "③ 基础策略开关"
+grpAdv   = "④ 高级策略开关"
+grpHTF   = "⑤ 多周期共振过滤 HTF"
+grpRisk  = "⑥ 风控参数（SL/TP）"
+grpBT    = "⑦ 回测设置"
+grpView  = "⑧ 图面显示"
+
+// ─── ① 均线设置 ─────────────────────────────────────────────────
+maFastLen   = input.int(20,  "短期均线 EMA 周期（默认 20）",  minval=2,  group=grpMA)
+maMidLen    = input.int(60,  "中期均线 EMA 周期（默认 60）",  minval=2,  group=grpMA)
+maSlowLen   = input.int(144, "长期均线 EMA 周期（默认 144）", minval=2,  group=grpMA)
+useEMAorSMA = input.string("EMA", "均线类型（EMA / SMA）", options=["EMA","SMA"], group=grpMA)
+
+// ─── ② 波段点与关键水平 ─────────────────────────────────────────
+swingLeft     = input.int(3,    "波段点左侧 K 线数",     minval=1, group=grpSW)
+swingRight    = input.int(3,    "波段点右侧 K 线数",     minval=1, group=grpSW)
+clusterTolPct = input.float(0.25, "关键水平聚合容差(%)",      minval=0.01, step=0.05, group=grpSW) / 100.0
+maxSwings     = input.int(40,   "保留最近波段点数量",     minval=10, group=grpSW)
+minTouches    = input.int(2,    "关键水平最少触碰次数",   minval=1, group=grpSW)
+levelLookback = input.int(200,  "关键水平仅回看最近N根K线", minval=50, group=grpSW)
+
+// ─── ③ 基础策略开关（4 大架构） ───────────────────────────────
+enBreakout    = input.bool(true, "① 顺势突破入场",           group=grpStr)
+enPullback    = input.bool(true, "② 顺势回撤入场（推荐）",    group=grpStr)
+enFalseBreak  = input.bool(true, "③ 关键水平假突破",          group=grpStr)
+enRange       = input.bool(true, "④ 区间边缘交易",            group=grpStr)
+
+// ─── ④ 高级策略开关 ────────────────────────────────────────────
+enRetest      = input.bool(true,  "⑤ 突破回调入场（支阻互换）", group=grpAdv)
+enDoubleTB    = input.bool(true,  "⑥ 双顶/双底反转",            group=grpAdv)
+enStrongWeak  = input.bool(true,  "⑦ 强趋势弱回撤延续",         group=grpAdv)
+enClimaxRev   = input.bool(false, "⑧ 趋势尖峰反转（高胜率低）", group=grpAdv)
+enExhaustion  = input.bool(false, "⑨ 动能衰竭/三推反转",        group=grpAdv)
+enFailedRev   = input.bool(true,  "⑩ 失败反转顺势再入场",       group=grpAdv)
+enMeanRev     = input.bool(false, "⑪ 均值回归（偏离 MA144）",   group=grpAdv)
+
+// ─── ⑤ 多周期共振过滤 ───────────────────────────────────────────
+enHTF = input.bool(false, "启用 HTF 共振过滤（与高周期趋势同向）", group=grpHTF)
+htfTF = input.timeframe("240", "高周期 HTF", options=["60","120","240","D","W"], group=grpHTF)
+
+// ─── ⑥ 风控参数（SL/TP） ──────────────────────────────────────────
+slBufferATR = input.float(0.3, "止损在摆动点外再扩 N 倍 ATR",   minval=0.0, step=0.1, group=grpRisk)
+atrLen      = input.int(14,  "ATR 周期",                         minval=2,   group=grpRisk)
+rr1         = input.float(2.0, "止盈1 = N 倍风险 R（默认 2R）",   minval=0.5, step=0.1, group=grpRisk)
+rr2         = input.float(3.0, "止盈2 = N 倍风险 R（默认 3R）",   minval=0.5, step=0.1, group=grpRisk)
+
+// ─── ⑦ 回测设置 ──────────────────────────────────────────────────
+useDateRange = input.bool(false, "限制回测日期范围",                group=grpBT)
+startDate    = input.time(timestamp("01 Jan 2020 00:00 +0000"), "开始时间", group=grpBT)
+endDate      = input.time(timestamp("31 Dec 2099 23:59 +0000"), "结束时间", group=grpBT)
+
+riskPerTrade = input.float(1.0, "单笔风险占账户 %（1 = 仅亏 1%）", minval=0.1, maxval=10.0, step=0.1, group=grpBT)
+useRiskSizing = input.bool(true, "按单笔风险%动态计算仓位（覆盖默认 default_qty_value）", group=grpBT)
+
+useTPSplit   = input.bool(true, "分批止盈：先 TP1 平掉 N%，剩余 TP2 平仓", group=grpBT)
+tp1PctClose  = input.float(50.0, "TP1 平仓比例 %", minval=10.0, maxval=100.0, step=5.0, group=grpBT)
+
+moveSLToBE   = input.bool(true, "TP1 触发后把 SL 移到入场价（保本，类似书中做法）", group=grpBT)
+
+allowLong    = input.bool(true, "允许做多",  group=grpBT)
+allowShort   = input.bool(true, "允许做空",  group=grpBT)
+
+// ─── ⑧ 图面显示 ──────────────────────────────────────────────────
+showMA       = input.bool(true,  "显示 3 条均线",            group=grpView)
+showSignalsBG = input.bool(true, "信号 K 线背景高亮",         group=grpView)
+
+// =============================================================================
+// 1. 基础指标：均线 / ATR / HTF
+// =============================================================================
+maFunc(src, len) =>
+    useEMAorSMA == "EMA" ? ta.ema(src, len) : ta.sma(src, len)
+
+maFast = maFunc(close, maFastLen)
+maMid  = maFunc(close, maMidLen)
+maSlow = maFunc(close, maSlowLen)
+atr    = ta.atr(atrLen)
+
+plot(showMA ? maFast : na, "MA20",  color=color.new(color.yellow, 0), linewidth=1)
+plot(showMA ? maMid  : na, "MA60",  color=color.new(color.orange, 0), linewidth=1)
+plot(showMA ? maSlow : na, "MA144", color=color.new(color.red, 0),    linewidth=2)
+
+htfMA      = request.security(syminfo.tickerid, htfTF, ta.ema(close, 20), lookahead=barmerge.lookahead_off)
+htfMAPrev  = request.security(syminfo.tickerid, htfTF, ta.ema(close, 20)[1], lookahead=barmerge.lookahead_off)
+htfClose   = request.security(syminfo.tickerid, htfTF, close, lookahead=barmerge.lookahead_off)
+htfUp      = not na(htfMA) and not na(htfMAPrev) and htfMA >= htfMAPrev and htfClose >= htfMA
+htfDn      = not na(htfMA) and not na(htfMAPrev) and htfMA <= htfMAPrev and htfClose <= htfMA
+htfAllow(isLong) =>
+    not enHTF or (isLong ? htfUp : htfDn)
+
+// =============================================================================
+// 2. 波段点识别
+// =============================================================================
+pivH = ta.pivothigh(high, swingLeft, swingRight)
+pivL = ta.pivotlow(low,  swingLeft, swingRight)
+
+var array<float> shPrice = array.new<float>()
+var array<int>   shBar   = array.new<int>()
+var array<float> slPrice = array.new<float>()
+var array<int>   slBar   = array.new<int>()
+
+if not na(pivH)
+    array.push(shPrice, pivH)
+    array.push(shBar,   bar_index - swingRight)
+    if array.size(shPrice) > maxSwings
+        array.shift(shPrice)
+        array.shift(shBar)
+
+if not na(pivL)
+    array.push(slPrice, pivL)
+    array.push(slBar,   bar_index - swingRight)
+    if array.size(slPrice) > maxSwings
+        array.shift(slPrice)
+        array.shift(slBar)
+
+f_getLast(arr, offsetFromEnd) =>
+    sz = array.size(arr)
+    sz >= offsetFromEnd + 1 ? array.get(arr, sz - 1 - offsetFromEnd) : na
+
+recentSH = f_getLast(shPrice, 0)
+priorSH  = f_getLast(shPrice, 1)
+recentSL = f_getLast(slPrice, 0)
+priorSL  = f_getLast(slPrice, 1)
+
+// =============================================================================
+// 3. 趋势识别
+// =============================================================================
+ema20Slope = nz(maFast - maFast[10]) / nz(maFast[10], 1)
+
+getTrend() =>
+    szH = array.size(shPrice)
+    szL = array.size(slPrice)
+    t = "range"
+    if szH >= 2 and szL >= 2
+        h1 = array.get(shPrice, szH - 1)
+        h2 = array.get(shPrice, szH - 2)
+        l1 = array.get(slPrice, szL - 1)
+        l2 = array.get(slPrice, szL - 2)
+        up   = h1 > h2 and l1 > l2 and ema20Slope >  0.0005
+        down = h1 < h2 and l1 < l2 and ema20Slope < -0.0005
+        t := up ? "up" : down ? "down" : "range"
+    t
+
+trend = getTrend()
+
+// =============================================================================
+// 4. PA 信号
+// =============================================================================
+rng      = high - low
+bodyAbs  = math.abs(close - open)
+upShadow = high - math.max(open, close)
+dnShadow = math.min(open, close) - low
+
+bullEngulf = close[1] < open[1] and close > open and close >= open[1] and open <= close[1] and bodyAbs > bodyAbs[1] * 0.9
+bearEngulf = close[1] > open[1] and close < open and close <= open[1] and open >= close[1] and bodyAbs > bodyAbs[1] * 0.9
+
+hammer       = rng > 0 and dnShadow >= rng * 0.6 and bodyAbs <= rng * 0.35
+shootingStar = rng > 0 and upShadow >= rng * 0.6 and bodyAbs <= rng * 0.35
+
+bullTwoBar = close[1] < open[1] and close > open and close > open[1]
+     and bodyAbs[1] > (high[1] - low[1]) * 0.5 and bodyAbs > rng * 0.5
+bearTwoBar = close[1] > open[1] and close < open and close < open[1]
+     and bodyAbs[1] > (high[1] - low[1]) * 0.5 and bodyAbs > rng * 0.5
+
+strongBull = rng > 0 and bodyAbs / rng >= 0.6 and close > open and (high - close) <= rng * 0.2 and rng >= atr * 0.8
+strongBear = rng > 0 and bodyAbs / rng >= 0.6 and close < open and (close - low) <= rng * 0.2 and rng >= atr * 0.8
+
+doji = rng > 0 and bodyAbs <= rng * 0.15
+
+paBull = bullEngulf or hammer       or bullTwoBar
+paBear = bearEngulf or shootingStar or bearTwoBar
+
+// =============================================================================
+// 5. 策略检测（11 个 + HTF 过滤），与指标版完全一致
+// =============================================================================
+
+// ① 顺势突破入场
+breakoutLong  = enBreakout and trend == "up"   and strongBull
+     and not na(recentSH) and close > recentSH and close[1] <= recentSH
+     and htfAllow(true)
+breakoutShort = enBreakout and trend == "down" and strongBear
+     and not na(recentSL) and close < recentSL and close[1] >= recentSL
+     and htfAllow(false)
+
+// ② 顺势回撤入场
+touchedFastMA_Low  = low  <= maFast or low  <= maMid
+touchedFastMA_High = high >= maFast or high >= maMid
+pullbackLong  = enPullback and trend == "up"   and paBull and touchedFastMA_Low  and close > maFast
+     and htfAllow(true)
+pullbackShort = enPullback and trend == "down" and paBear and touchedFastMA_High and close < maFast
+     and htfAllow(false)
+
+// ③ 关键水平假突破
+brokeAbove = false
+brokeBelow = false
+if not na(priorSH)
+    for i = 1 to 5
+        if high[i] > priorSH
+            brokeAbove := true
+            break
+if not na(priorSL)
+    for i = 1 to 5
+        if low[i] < priorSL
+            brokeBelow := true
+            break
+falseBreakShort = enFalseBreak and not na(priorSH) and brokeAbove and close < priorSH and paBear
+     and htfAllow(false)
+falseBreakLong  = enFalseBreak and not na(priorSL) and brokeBelow and close > priorSL and paBull
+     and htfAllow(true)
+
+// ④ 区间边缘交易
+edgeUpper  = not na(priorSH) and math.abs(close - priorSH) / priorSH < 0.005
+edgeLower  = not na(priorSL) and math.abs(close - priorSL) / priorSL < 0.005
+rangeShort = enRange and trend == "range" and edgeUpper and paBear
+rangeLong  = enRange and trend == "range" and edgeLower and paBull
+
+// ⑤ 突破回调入场（支阻互换）
+brokeAboveRecently = false
+brokeBelowRecently = false
+if not na(priorSH)
+    for i = 1 to 20
+        if close[i] > priorSH and close[i+1] <= priorSH
+            brokeAboveRecently := true
+            break
+if not na(priorSL)
+    for i = 1 to 20
+        if close[i] < priorSL and close[i+1] >= priorSL
+            brokeBelowRecently := true
+            break
+nearAboveLvl = not na(priorSH) and priorSH != 0 and math.abs(low - priorSH) / priorSH < 0.006 and close > priorSH
+nearBelowLvl = not na(priorSL) and priorSL != 0 and math.abs(high - priorSL) / priorSL < 0.006 and close < priorSL
+retestLong   = enRetest and trend == "up"   and brokeAboveRecently and nearAboveLvl and paBull and htfAllow(true)
+retestShort  = enRetest and trend == "down" and brokeBelowRecently and nearBelowLvl and paBear and htfAllow(false)
+
+// ⑥ 双顶 / 双底反转
+doubleTopClose = not na(recentSH) and not na(priorSH) and priorSH != 0 and math.abs(recentSH - priorSH) / priorSH < 0.005
+doubleBotClose = not na(recentSL) and not na(priorSL) and priorSL != 0 and math.abs(recentSL - priorSL) / priorSL < 0.005
+doubleTopShort = enDoubleTB and doubleTopClose and paBear and high >= priorSH * 0.995 and htfAllow(false)
+doubleBotLong  = enDoubleTB and doubleBotClose and paBull and low  <= priorSL * 1.005 and htfAllow(true)
+
+// ⑦ 强趋势弱回撤延续
+countStrongBull = 0
+countStrongBear = 0
+for i = 1 to 30
+    if strongBull[i]
+        countStrongBull := countStrongBull + 1
+    if strongBear[i]
+        countStrongBear := countStrongBear + 1
+recent3HighLow  = math.max(high[1], high[2], high[3]) - math.min(low[1], low[2], low[3])
+weakPullback    = recent3HighLow < atr * 1.2
+strongWeakLong  = enStrongWeak and trend == "up"   and countStrongBull >= 3 and weakPullback and paBull and close > maFast and htfAllow(true)
+strongWeakShort = enStrongWeak and trend == "down" and countStrongBear >= 3 and weakPullback and paBear and close < maFast and htfAllow(false)
+
+// ⑧ 趋势尖峰反转
+climaxBarBull  = bodyAbs[1] > atr * 1.8 and close[1] > open[1]
+climaxBarBear  = bodyAbs[1] > atr * 1.8 and close[1] < open[1]
+climaxRevShort = enClimaxRev and climaxBarBull and paBear and htfAllow(false)
+climaxRevLong  = enClimaxRev and climaxBarBear and paBull and htfAllow(true)
+
+// ⑨ 动能衰竭/三推反转
+exhaustTop = false
+exhaustBot = false
+szHArr = array.size(shPrice)
+szLArr = array.size(slPrice)
+if szHArr >= 3
+    h_a = array.get(shPrice, szHArr - 3)
+    h_b = array.get(shPrice, szHArr - 2)
+    h_c = array.get(shPrice, szHArr - 1)
+    if h_c > h_b and h_b > h_a and (h_c - h_b) < (h_b - h_a) * 0.7
+        exhaustTop := true
+if szLArr >= 3
+    l_a = array.get(slPrice, szLArr - 3)
+    l_b = array.get(slPrice, szLArr - 2)
+    l_c = array.get(slPrice, szLArr - 1)
+    if l_c < l_b and l_b < l_a and (l_b - l_c) < (l_a - l_b) * 0.7
+        exhaustBot := true
+exhaustionShort = enExhaustion and exhaustTop and paBear and htfAllow(false)
+exhaustionLong  = enExhaustion and exhaustBot and paBull and htfAllow(true)
+
+// ⑩ 失败反转顺势再入场
+brokeMidDn = false
+brokeMidUp = false
+for i = 1 to 10
+    if close[i] < maMid[i]
+        brokeMidDn := true
+    if close[i] > maMid[i]
+        brokeMidUp := true
+failedRevLong  = enFailedRev and trend == "up"   and brokeMidDn and close > maFast and paBull and htfAllow(true)
+failedRevShort = enFailedRev and trend == "down" and brokeMidUp and close < maFast and paBear and htfAllow(false)
+
+// ⑪ 均值回归
+devFromSlow = not na(maSlow) ? (close - maSlow) : 0.0
+meanRevShort = enMeanRev and devFromSlow >  atr * 2.5 and paBear
+meanRevLong  = enMeanRev and devFromSlow < -atr * 2.5 and paBull
+
+// =============================================================================
+// 6. 信号聚合 + SL/TP 计算（与指标版一致）
+// =============================================================================
+longSig  = breakoutLong  or pullbackLong  or falseBreakLong  or rangeLong
+     or retestLong or doubleBotLong or strongWeakLong or climaxRevLong
+     or exhaustionLong or failedRevLong or meanRevLong
+shortSig = breakoutShort or pullbackShort or falseBreakShort or rangeShort
+     or retestShort or doubleTopShort or strongWeakShort or climaxRevShort
+     or exhaustionShort or failedRevShort or meanRevShort
+
+calcTrade(isLong) =>
+    entry = close
+    sl    = 0.0
+    tp1   = 0.0
+    tp2   = 0.0
+    if isLong
+        baseSL = math.min(low, nz(low[1], low), nz(recentSL, low))
+        sl := baseSL - atr * slBufferATR
+        risk = entry - sl
+        tp1 := entry + risk * rr1
+        tp2 := entry + risk * rr2
+    else
+        baseSL = math.max(high, nz(high[1], high), nz(recentSH, high))
+        sl := baseSL + atr * slBufferATR
+        risk = sl - entry
+        tp1 := entry - risk * rr1
+        tp2 := entry - risk * rr2
+    [entry, sl, tp1, tp2]
+
+signalShortName() =>
+    s = ""
+    if breakoutLong
+        s := "BreakL"
+    else if pullbackLong
+        s := "PullbackL"
+    else if falseBreakLong
+        s := "FakeBrkL"
+    else if retestLong
+        s := "RetestL"
+    else if doubleBotLong
+        s := "DoubleBotL"
+    else if strongWeakLong
+        s := "StrongL"
+    else if failedRevLong
+        s := "FailRevL"
+    else if rangeLong
+        s := "RangeL"
+    else if climaxRevLong
+        s := "ClimaxL"
+    else if exhaustionLong
+        s := "ExhaustL"
+    else if meanRevLong
+        s := "MeanRevL"
+    else if breakoutShort
+        s := "BreakS"
+    else if pullbackShort
+        s := "PullbackS"
+    else if falseBreakShort
+        s := "FakeBrkS"
+    else if retestShort
+        s := "RetestS"
+    else if doubleTopShort
+        s := "DoubleTopS"
+    else if strongWeakShort
+        s := "StrongS"
+    else if failedRevShort
+        s := "FailRevS"
+    else if rangeShort
+        s := "RangeS"
+    else if climaxRevShort
+        s := "ClimaxS"
+    else if exhaustionShort
+        s := "ExhaustS"
+    else if meanRevShort
+        s := "MeanRevS"
+    s
+
+// =============================================================================
+// 7. 回测时间窗口
+// =============================================================================
+inBacktestWindow = not useDateRange or (time >= startDate and time <= endDate)
+
+// =============================================================================
+// 8. 策略下单（entry / exit）
+// =============================================================================
+// 仓位大小：按"单笔风险 riskPerTrade% 账户资金"反推合约/股数
+//   所需仓量 = (账户权益 × riskPerTrade%) / |entry - SL|
+f_posSize(entry, sl) =>
+    riskAbs = math.abs(entry - sl)
+    riskAbs > 0 ? (strategy.equity * riskPerTrade / 100.0) / riskAbs : na
+
+// --- 前向声明，供后面保本逻辑使用 ---
+var float orig_TP1_L = na
+var float orig_TP2_L = na
+var float base_qty_L = na
+var bool  tp1Hit_L   = false
+var float orig_TP1_S = na
+var float orig_TP2_S = na
+var float base_qty_S = na
+var bool  tp1Hit_S   = false
+
+// --- 做多 ---
+if allowLong and longSig and inBacktestWindow and strategy.position_size <= 0
+    [eL, sLong, t1L, t2L] = calcTrade(true)
+    qtyL = useRiskSizing ? f_posSize(eL, sLong) : na
+    cmt  = signalShortName()
+    if not na(qtyL) and qtyL > 0
+        strategy.entry("Long", strategy.long, qty=qtyL, comment=cmt)
+    else
+        strategy.entry("Long", strategy.long, comment=cmt)
+    if useTPSplit
+        strategy.exit("L-TP1", "Long", stop=sLong, limit=t1L,
+             qty_percent=tp1PctClose,
+             comment_profit="TP1", comment_loss="SL")
+        strategy.exit("L-TP2", "Long", stop=sLong, limit=t2L,
+             comment_profit="TP2", comment_loss="SL")
+    else
+        strategy.exit("L-Exit", "Long", stop=sLong, limit=t1L,
+             comment_profit="TP1", comment_loss="SL")
+    // 重置保本状态（覆盖多空反手时残留的旧值）
+    orig_TP1_L := t1L
+    orig_TP2_L := t2L
+    base_qty_L := na
+    tp1Hit_L   := false
+
+// --- 做空 ---
+if allowShort and shortSig and inBacktestWindow and strategy.position_size >= 0
+    [eS, sShort, t1S, t2S] = calcTrade(false)
+    qtyS = useRiskSizing ? f_posSize(eS, sShort) : na
+    cmt  = signalShortName()
+    if not na(qtyS) and qtyS > 0
+        strategy.entry("Short", strategy.short, qty=qtyS, comment=cmt)
+    else
+        strategy.entry("Short", strategy.short, comment=cmt)
+    if useTPSplit
+        strategy.exit("S-TP1", "Short", stop=sShort, limit=t1S,
+             qty_percent=tp1PctClose,
+             comment_profit="TP1", comment_loss="SL")
+        strategy.exit("S-TP2", "Short", stop=sShort, limit=t2S,
+             comment_profit="TP2", comment_loss="SL")
+    else
+        strategy.exit("S-Exit", "Short", stop=sShort, limit=t1S,
+             comment_profit="TP1", comment_loss="SL")
+    orig_TP1_S := t1S
+    orig_TP2_S := t2S
+    base_qty_S := na
+    tp1Hit_S   := false
+
+// --- TP1 触发后把剩余仓位的 SL 移到入场价（保本，仿书 §8.1 动态管理思路）---
+// 实现思路：
+//   1) 入场时已记录原始 TP1/TP2（上面 entry 块里），base_qty 在下一根固化。
+//   2) 当 strategy.position_size 相对 base 变小，说明 TP1 部分已成交 → 置 flag。
+//   3) 下一根开始用 strategy.exit 同名 id 重新下单，stop 改成入场价，
+//      避免与首次下单挤在同一根 K 线（规避同根双出场）。
+
+// 空仓时重置所有保本相关状态
+if strategy.position_size == 0
+    orig_TP1_L := na
+    orig_TP2_L := na
+    base_qty_L := na
+    tp1Hit_L   := false
+    orig_TP1_S := na
+    orig_TP2_S := na
+    base_qty_S := na
+    tp1Hit_S   := false
+
+// 入场后下一根：固化 base_qty（此时订单已真实成交）
+if strategy.position_size > 0 and na(base_qty_L)
+    base_qty_L := strategy.position_size
+if strategy.position_size < 0 and na(base_qty_S)
+    base_qty_S := math.abs(strategy.position_size)
+
+// 检测 TP1 是否已成交（仓量相比基准变小 ≥ 5%）
+if not tp1Hit_L and not na(base_qty_L) and strategy.position_size > 0
+     and strategy.position_size < base_qty_L * 0.95
+    tp1Hit_L := true
+if not tp1Hit_S and not na(base_qty_S) and strategy.position_size < 0
+     and math.abs(strategy.position_size) < base_qty_S * 0.95
+    tp1Hit_S := true
+
+// 触发保本：同名 id 重新下 L-TP2 / S-TP2，stop 改到 entry 价
+if moveSLToBE and useTPSplit and strategy.position_size > 0 and tp1Hit_L
+     and not na(orig_TP2_L)
+    entryPxL = strategy.position_avg_price
+    strategy.exit("L-TP2", "Long", stop=entryPxL, limit=orig_TP2_L,
+         comment_profit="TP2", comment_loss="BE")
+if moveSLToBE and useTPSplit and strategy.position_size < 0 and tp1Hit_S
+     and not na(orig_TP2_S)
+    entryPxS = strategy.position_avg_price
+    strategy.exit("S-TP2", "Short", stop=entryPxS, limit=orig_TP2_S,
+         comment_profit="TP2", comment_loss="BE")
+
+// =============================================================================
+// 9. 可选：信号 K 线背景高亮（仅用于肉眼核对，不影响回测）
+// =============================================================================
+bgcolor(showSignalsBG and longSig  ? color.new(color.lime, 85) : na, title="多头信号背景")
+bgcolor(showSignalsBG and shortSig ? color.new(color.red,  85) : na, title="空头信号背景")
+
+// =============================================================================
+// 10. 把关键数值画到图上（仅做视觉参考）
+// =============================================================================
+plot(strategy.position_size > 0 ? strategy.position_avg_price : na, "仓位入场价",
+     color=color.new(color.aqua, 0), style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size < 0 ? strategy.position_avg_price : na, "仓位入场价(空)",
+     color=color.new(color.fuchsia, 0), style=plot.style_linebr, linewidth=2)

@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: MIT
+// =============================================================================
+//  PA 顺势突破入场 · BTC / GOLD 专属调优版 —— 指标 (Pine Script v6 Indicator)
+// -----------------------------------------------------------------------------
+//  与同目录下 trend_breakout.pine（Strategy 回测版）共用完全一致的检测逻辑，
+//  本文件把"下单 / strategy.exit"替换为：
+//      ① 三角箭头（鼠标悬浮查看信号依据 + 最终结果）
+//      ② SL / TP 水平线（虚线止损、实线止盈）
+//      ③ 右上角信息面板（与 trade_is_practice.pine 样式一致，13 行）
+//      ④ alertcondition + alert() 提醒
+//
+//  用法：
+//      1) TradingView Pine 编辑器 → 新建 → 粘贴 → 保存 → 添加到图表
+//      2) 指标设置里把「品种预设」切成 BTC 或 GOLD，即可自动套用最优参数
+//      3) 鼠标悬停三角箭头可查看该笔信号的完整依据及最终结果
+//          ✅ 成功（触及 TP1 / TP2） / ❌ 失败（触及 SL） / ⏳ 进行中 / ⚠️ 超时未知
+// =============================================================================
+//@version=6
+indicator("Trend Break indicator",
+     shorttitle="TBI",
+     overlay=true,
+     max_lines_count=500,
+     max_labels_count=500,
+     max_boxes_count=100)
+
+// =============================================================================
+// 0. 品种预设
+// -----------------------------------------------------------------------------
+//  preset    ：BTC / GOLD 自动套用硬编码最优参数；Custom = 全部使用手动值
+//  override ：勾选后，即使 preset=BTC/GOLD，所有"⭐手动参数"也会覆盖预设
+// =============================================================================
+grpPreset = "① 品种预设（选 BTC / GOLD 自动套用最优参数）"
+preset = input.string("BTC", "品种（BTC / GOLD / Custom）",
+     options=["BTC","GOLD","Custom"], group=grpPreset)
+overridePreset = input.bool(false, "🔧 覆盖预设（使用下方手动参数）",
+     tooltip="勾选后，下方 ③/④/⑤/⑥/⑦ 里所有手动值都会生效，即便 preset 选的是 BTC 或 GOLD。" +
+             "不勾选则 BTC / GOLD 预设的硬编码值优先，手动值被忽略。",
+     group=grpPreset)
+
+// 是否使用手动输入（Custom 自动为 true；BTC/GOLD 下需勾选 override 才 true）
+useCustomParams = preset == "Custom" or overridePreset
+
+// =============================================================================
+// 1. 主要开关
+// =============================================================================
+grpCore = "② 核心开关"
+allowLong  = input.bool(true, "允许多头信号", group=grpCore)
+allowShort = input.bool(true, "允许空头信号", group=grpCore)
+
+// =============================================================================
+// 2. 均线与 ATR
+// =============================================================================
+grpMA = "③ 均线 / ATR"
+maFastLen = input.int(20, "EMA 快线周期",  minval=5,  group=grpMA)
+maMidLen  = input.int(60, "EMA 中线周期",  minval=10, group=grpMA)
+atrLen    = input.int(14, "ATR 周期",       minval=2,  group=grpMA)
+
+maFast = ta.ema(close, maFastLen)
+maMid  = ta.ema(close, maMidLen)
+atr    = ta.atr(atrLen)
+
+plot(maFast, "EMA20", color=color.new(color.yellow, 0), linewidth=1)
+plot(maMid,  "EMA60", color=color.new(color.orange, 0), linewidth=1)
+
+// =============================================================================
+// 3. 波段点
+// =============================================================================
+grpSW = "④ 波段点参数"
+swingLeft_i  = input.int(3, "波段点左侧 K 线数（Custom 使用）", minval=1, group=grpSW)
+swingRight_i = input.int(3, "波段点右侧 K 线数（Custom 使用）", minval=1, group=grpSW)
+
+swingLeft  = useCustomParams ? swingLeft_i  : (preset == "BTC" ? 3 : 4)
+swingRight = useCustomParams ? swingRight_i : (preset == "BTC" ? 3 : 4)
+
+pivH = ta.pivothigh(high, swingLeft, swingRight)
+pivL = ta.pivotlow(low,  swingLeft, swingRight)
+
+var array<float> shPrice = array.new<float>()
+var array<int>   shBar   = array.new<int>()
+var array<float> slPrice = array.new<float>()
+var array<int>   slBar   = array.new<int>()
+
+maxSwings = 40
+if not na(pivH)
+    array.push(shPrice, pivH)
+    array.push(shBar,   bar_index - swingRight)
+    if array.size(shPrice) > maxSwings
+        array.shift(shPrice)
+        array.shift(shBar)
+if not na(pivL)
+    array.push(slPrice, pivL)
+    array.push(slBar,   bar_index - swingRight)
+    if array.size(slPrice) > maxSwings
+        array.shift(slPrice)
+        array.shift(slBar)
+
+f_last(arr, off) =>
+    sz = array.size(arr)
+    sz >= off + 1 ? array.get(arr, sz - 1 - off) : na
+
+recentSH = f_last(shPrice, 0)
+priorSH  = f_last(shPrice, 1)
+recentSL = f_last(slPrice, 0)
+priorSL  = f_last(slPrice, 1)
+
+// 为解决 ta.pivothigh 的右侧确认延迟，再算一个"近 N 根滚动最高/最低"作为突破位候选，
+// 由 preset 决定 N；当 recentSH 刚更新时，突破往往已经发生，
+// 用滚动 MAX/MIN 可以更及时地捕捉突破。
+rollLen_i   = input.int(20, "滚动极值窗口 N（Custom 使用）", minval=5, group=grpSW)
+rollLen     = useCustomParams ? rollLen_i : (preset == "BTC" ? 20 : 30)
+// 用上一根之前的窗口，避免本根自己跟自己比较
+rollHigh    = ta.highest(high[1], rollLen)
+rollLow     = ta.lowest(low[1],   rollLen)
+
+// 最终使用的突破参考位：优先 recentSH（更精确的摆动点），退化到 rollHigh
+useSH = not na(recentSH) ? recentSH : rollHigh
+useSL = not na(recentSL) ? recentSL : rollLow
+
+// =============================================================================
+// 4. HTF 共振
+// =============================================================================
+grpHTF = "⑤ HTF 多周期共振"
+enHTF_i = input.bool(true, "启用 HTF 共振过滤", group=grpHTF)
+htfTF_i = input.timeframe("240", "HTF 周期（Custom 使用）",
+     options=["60","120","240","360","D","W"], group=grpHTF)
+
+enHTF = useCustomParams ? enHTF_i : true
+htfTF = useCustomParams ? htfTF_i : (preset == "BTC" ? "240" : "D")
+
+htfMA     = request.security(syminfo.tickerid, htfTF, ta.ema(close, 20),    lookahead=barmerge.lookahead_off)
+htfMAPrev = request.security(syminfo.tickerid, htfTF, ta.ema(close, 20)[1], lookahead=barmerge.lookahead_off)
+htfClose  = request.security(syminfo.tickerid, htfTF, close,                lookahead=barmerge.lookahead_off)
+htfUp = not na(htfMA) and not na(htfMAPrev) and htfMA >= htfMAPrev and htfClose >= htfMA
+htfDn = not na(htfMA) and not na(htfMAPrev) and htfMA <= htfMAPrev and htfClose <= htfMA
+htfOK(isLong) =>
+    not enHTF or (isLong ? htfUp : htfDn)
+
+// =============================================================================
+// 5. 质量过滤（★ 胜率关键区 ★）
+// -----------------------------------------------------------------------------
+// 各参数对【胜率】的影响强度（仅供调参优先级参考）：
+//   ⭐⭐⭐  HTF 共振（enHTF）               —— 最关键：违背大周期 = 高概率被打爆
+//   ⭐⭐⭐  结构过滤（requireAboveMA60）      —— 强制价格站在 EMA60 上方/下方
+//   ⭐⭐⭐  盘整过滤（useConsolid+consolidBars+maxConsolidATR）—— 没压缩就没爆发
+//   ⭐⭐⭐  回撤过滤（requirePullback）      —— 回调后突破 > 裸直追，避免追高
+//   ⭐⭐   RSI 上下界（rsiMaxLong / rsiMinShort）—— 防止在超买/超卖末端接单
+//   ⭐⭐   放量过滤（useVolFilter+minVolMult）—— 过滤"无量假突破"
+//   ⭐⭐   SL 上限（maxSLATR）              —— SL 过宽会把 R:R 稀释成赌博
+//   ⭐    强棒比例/振幅（minBodyRatio/minRangeATR）—— 次要，但能剔除影线突破
+//   ⭐    突破阈值（minBreakATR）           —— 过滤毛刺收盘
+//   ⭐    冷却（minBarsBetween）            —— 避免同一波段多次入场
+// 若要"再收紧"胜率，优先调 ⭐⭐⭐ 和 ⭐⭐ 的参数，最后再动 ⭐。
+// =============================================================================
+grpFlt = "⑥ 质量过滤（★ 胜率关键区 ★）"
+
+useVolFilter_i      = input.bool(true,  "⭐⭐ 交易量放大过滤",            group=grpFlt)
+minVolMult_i        = input.float(1.3,  "⭐⭐ 突破 K 线量 ≥ 20EMA 均量 × N",  minval=0.8, step=0.1, group=grpFlt)
+minBodyRatio_i      = input.float(0.60, "⭐ 强趋势棒 body/range 下限",       minval=0.3, step=0.05, group=grpFlt)
+minRangeATR_i       = input.float(0.8,  "⭐ 强趋势棒 range ≥ N × ATR",        minval=0.3, step=0.1,  group=grpFlt)
+minBreakATR_i       = input.float(0.08, "⭐ 收盘价至少超突破位 N × ATR",      minval=0.0, step=0.01, group=grpFlt)
+useConsolid_i       = input.bool(true,  "⭐⭐⭐ 启用突破前盘整压缩过滤",       group=grpFlt)
+consolidBars_i      = input.int(10,      "⭐⭐⭐ 盘整观察 N 根 K 线",           minval=3, maxval=20, group=grpFlt)
+maxConsolidATR_i    = input.float(2.2,  "⭐⭐⭐ 盘整 N 根 K 线极差 ≤ M × ATR", minval=0.5, step=0.1, group=grpFlt)
+requireAboveMA60_i  = input.bool(true,  "⭐⭐⭐ 强制结构：多头需 close>EMA60、空头反之", group=grpFlt)
+requirePullback_i   = input.bool(true,  "⭐⭐⭐ 要求突破前有回撤触碰 EMA20",   group=grpFlt)
+pullbackLookback_i  = input.int(10,     "⭐⭐⭐ 回撤在最近 N 根内出现",        minval=3, maxval=30, group=grpFlt)
+maxConsecStrong_i   = input.int(2,      "⭐⭐ 突破前连续同向强棒上限（防追高）", minval=1, maxval=10, group=grpFlt)
+rsiLen              = input.int(14,     "RSI 周期", minval=2, group=grpFlt)
+rsiMinLong_i        = input.float(45,   "⭐⭐ 多头 RSI 下限", minval=0, maxval=100, group=grpFlt)
+rsiMaxLong_i        = input.float(72,   "⭐⭐ 多头 RSI 上限（防超买追高）", minval=0, maxval=100, group=grpFlt)
+rsiMinShort_i       = input.float(28,   "⭐⭐ 空头 RSI 下限（防超卖追空）", minval=0, maxval=100, group=grpFlt)
+rsiMaxShort_i       = input.float(55,   "⭐⭐ 空头 RSI 上限", minval=0, maxval=100, group=grpFlt)
+minSlope_i          = input.float(0.0008, "EMA20 斜率阈值", minval=0.0, step=0.0001, group=grpFlt)
+minBarsBetween_i    = input.int(15,     "⭐ 两次同向信号最少间隔 N 根", minval=0, group=grpFlt)
+
+// ---- 解析生效值 --------------------------------------------------------------
+// 规则：useCustomParams=true → 使用手动输入值
+//       否则 → 使用 preset 硬编码值（BTC/GOLD）
+useVolFilter     = useCustomParams ? useVolFilter_i     : (preset == "BTC" ? true   : false)
+minVolMult       = useCustomParams ? minVolMult_i       : (preset == "BTC" ? 1.30   : 1.00)
+minBodyRatio     = useCustomParams ? minBodyRatio_i     : (preset == "BTC" ? 0.60   : 0.55)
+minRangeATR      = useCustomParams ? minRangeATR_i      : (preset == "BTC" ? 0.8    : 0.7)
+minBreakATR      = useCustomParams ? minBreakATR_i      : (preset == "BTC" ? 0.08   : 0.06)
+useConsolid      = useCustomParams ? useConsolid_i      : true
+consolidBars     = useCustomParams ? consolidBars_i     : (preset == "BTC" ? 10      : 6)
+maxConsolidATR   = useCustomParams ? maxConsolidATR_i   : (preset == "BTC" ? 2.2    : 2.0)
+requireAboveMA60 = useCustomParams ? requireAboveMA60_i : true
+requirePullback  = useCustomParams ? requirePullback_i  : true
+pullbackLookback = useCustomParams ? pullbackLookback_i : (preset == "BTC" ? 10     : 12)
+maxConsecStrong  = useCustomParams ? maxConsecStrong_i  : 2
+rsiMinLong       = useCustomParams ? rsiMinLong_i       : 45
+rsiMaxLong       = useCustomParams ? rsiMaxLong_i       : (preset == "BTC" ? 72     : 70)
+rsiMinShort      = useCustomParams ? rsiMinShort_i      : (preset == "BTC" ? 28     : 30)
+rsiMaxShort      = useCustomParams ? rsiMaxShort_i      : 55
+minSlope         = useCustomParams ? minSlope_i         : (preset == "BTC" ? 0.0008 : 0.0006)
+minBarsBetween   = useCustomParams ? minBarsBetween_i   : (preset == "BTC" ? 15     : 18)
+
+rng     = high - low
+bodyAbs = math.abs(close - open)
+
+strongBull = rng > 0 and bodyAbs / rng >= minBodyRatio
+     and close > open and (high - close) <= rng * 0.35 and rng >= atr * minRangeATR
+strongBear = rng > 0 and bodyAbs / rng >= minBodyRatio
+     and close < open and (close - low)  <= rng * 0.35 and rng >= atr * minRangeATR
+
+volEma     = ta.ema(volume, 20)
+// 当交易所没提供 volume（如部分现货黄金），volEma 可能为 0/na，此时直接视为通过
+volOK      = not useVolFilter or na(volEma) or volEma == 0 or (volume >= volEma * minVolMult)
+
+rsi        = ta.rsi(close, rsiLen)
+rsiOKLong  = rsi >= rsiMinLong  and rsi <= rsiMaxLong
+rsiOKShort = rsi >= rsiMinShort and rsi <= rsiMaxShort
+
+ema20Slope = nz(maFast - maFast[10]) / nz(maFast[10], 1)
+slopeUpOK  = ema20Slope >=  minSlope
+slopeDnOK  = ema20Slope <= -minSlope
+
+f_consolidated(look) =>
+    hh = high[1]
+    ll = low[1]
+    for i = 2 to look
+        hh := math.max(hh, high[i])
+        ll := math.min(ll, low[i])
+    (hh - ll) <= atr * maxConsolidATR
+consolidationOK = not useConsolid or f_consolidated(consolidBars)
+
+// 结构过滤：多头需站在 EMA60 之上、空头需位于 EMA60 之下
+structOKLong  = not requireAboveMA60 or close > maMid
+structOKShort = not requireAboveMA60 or close < maMid
+
+// 回撤过滤：最近 N 根 K 线内，至少有一根 K 线曾触碰或下穿 EMA20（多头） / 上穿 EMA20（空头）
+// 含义：确保不是在一波无回调直线上涨末端接单
+f_pulledBack(isLong) =>
+    found = false
+    for i = 1 to pullbackLookback
+        if isLong and low[i]  <= maFast[i]
+            found := true
+            break
+        if not isLong and high[i] >= maFast[i]
+            found := true
+            break
+    found
+pullbackOKLong  = not requirePullback or f_pulledBack(true)
+pullbackOKShort = not requirePullback or f_pulledBack(false)
+
+// 连涨/连跌过滤：过去 N 根若已经出现 maxConsecStrong 连续同向强棒，禁止追高/追空
+f_consecStrong(isLong) =>
+    cnt = 0
+    for i = 1 to maxConsecStrong + 2
+        isStrong = isLong ? (close[i] > open[i] and math.abs(close[i]-open[i])/math.max(high[i]-low[i],syminfo.mintick) >= minBodyRatio)
+             : (close[i] < open[i] and math.abs(close[i]-open[i])/math.max(high[i]-low[i],syminfo.mintick) >= minBodyRatio)
+        if isStrong
+            cnt := cnt + 1
+        else
+            break
+    cnt
+noOverextLong  = f_consecStrong(true)  < maxConsecStrong
+noOverextShort = f_consecStrong(false) < maxConsecStrong
+
+// 趋势：HH/HL 结构 OR EMA20 明显上行（任一满足即视为顺势，避免两个条件互相卡死）
+getTrend() =>
+    szH = array.size(shPrice)
+    szL = array.size(slPrice)
+    t = "range"
+    hhhl = false
+    lhll = false
+    if szH >= 2 and szL >= 2
+        h1 = array.get(shPrice, szH - 1)
+        h2 = array.get(shPrice, szH - 2)
+        l1 = array.get(slPrice, szL - 1)
+        l2 = array.get(slPrice, szL - 2)
+        hhhl := h1 > h2 and l1 > l2
+        lhll := h1 < h2 and l1 < l2
+    emaUp = slopeUpOK and close >= maFast
+    emaDn = slopeDnOK and close <= maFast
+    if hhhl or emaUp
+        t := "up"
+    if lhll or emaDn
+        t := t == "up" ? "up" : "down"
+    t
+trend = getTrend()
+
+// =============================================================================
+// 6. 突破触发（用 ta.crossover 避免 pivot 延迟问题）
+// =============================================================================
+levelUp = useSH + atr * minBreakATR
+levelDn = useSL - atr * minBreakATR
+
+crossUp   = ta.crossover(close, levelUp)
+crossDown = ta.crossunder(close, levelDn)
+
+breakoutLongRaw  = trend == "up"
+     and strongBull
+     and not na(useSH)
+     and crossUp
+     and htfOK(true)
+     and volOK
+     and rsiOKLong
+     and consolidationOK
+     and structOKLong
+     and pullbackOKLong
+     and noOverextLong
+
+breakoutShortRaw = trend == "down"
+     and strongBear
+     and not na(useSL)
+     and crossDown
+     and htfOK(false)
+     and volOK
+     and rsiOKShort
+     and consolidationOK
+     and structOKShort
+     and pullbackOKShort
+     and noOverextShort
+
+var int lastLongBar  = -100000
+var int lastShortBar = -100000
+longGate  = bar_index - lastLongBar  >= minBarsBetween
+shortGate = bar_index - lastShortBar >= minBarsBetween
+
+breakoutLong  = allowLong  and breakoutLongRaw  and longGate
+breakoutShort = allowShort and breakoutShortRaw and shortGate
+
+// =============================================================================
+// 7. SL / TP 计算
+// =============================================================================
+grpRisk = "⑦ 风控（SL / TP）"
+// ⭐⭐ maxSLATR 是"胜率 vs R:R"的杠杆：
+//   —— 调小（如 1.5）：SL 贴身，R:R 更优，但易被震出（胜率可能略降）
+//   —— 调大（如 3.0）：SL 宽松，不易震出，但 R 变小、TP 变近（胜率可能略升但每笔利润下降）
+slBufATR_i  = input.float(0.35, "SL 在参考低/高点外再扩 N × ATR", minval=0.0, step=0.05, group=grpRisk)
+maxSLATR_i  = input.float(2.0,  "⭐⭐ SL 距入场最大 N × ATR（硬上限）", minval=0.5, step=0.1, group=grpRisk)
+slLookback_i= input.int(3,      "SL 参考最近 N 根极值", minval=1, maxval=10, group=grpRisk)
+rr1_i       = input.float(1.5,  "TP1 = N × R", minval=0.5, step=0.1, group=grpRisk)
+rr2_i       = input.float(2.5,  "TP2 = N × R", minval=0.5, step=0.1, group=grpRisk)
+
+slBufATR   = useCustomParams ? slBufATR_i   : (preset == "BTC" ? 0.35 : 0.30)
+maxSLATR   = useCustomParams ? maxSLATR_i   : (preset == "BTC" ? 2.0  : 1.8)
+slLookback = useCustomParams ? slLookback_i : (preset == "BTC" ? 3    : 4)
+rr1        = useCustomParams ? rr1_i        : 1.5
+rr2        = useCustomParams ? rr2_i        : (preset == "BTC" ? 2.5  : 3.0)
+
+// 取最近 N 根 K 线极值作为 baseSL，而不是用遥远的 recentSL/recentSH（避免 SL 飞远）
+f_recentLow(n) =>
+    v = low
+    if n >= 2
+        for i = 1 to n - 1
+            v := math.min(v, nz(low[i],  v))
+    v
+f_recentHigh(n) =>
+    v = high
+    if n >= 2
+        for i = 1 to n - 1
+            v := math.max(v, nz(high[i], v))
+    v
+
+f_calc(isLong) =>
+    e   = close
+    sl  = 0.0
+    tp1 = 0.0
+    tp2 = 0.0
+    if isLong
+        baseSL = f_recentLow(slLookback) - atr * slBufATR
+        // 硬上限：SL 距入场不得超过 maxSLATR × ATR
+        slMin  = e - atr * maxSLATR
+        sl := math.max(baseSL, slMin)
+        risk = e - sl
+        tp1 := e + risk * rr1
+        tp2 := e + risk * rr2
+    else
+        baseSL = f_recentHigh(slLookback) + atr * slBufATR
+        slMax  = e + atr * maxSLATR
+        sl := math.min(baseSL, slMax)
+        risk = sl - e
+        tp1 := e - risk * rr1
+        tp2 := e - risk * rr2
+    [e, sl, tp1, tp2]
+
+// =============================================================================
+// 8. 显示设置
+// =============================================================================
+grpView = "⑧ 显示设置"
+showSignals       = input.bool(true, "显示三角箭头 BUY / SELL",   group=grpView)
+maxRecentTriangles= input.int(50,     "最多保留最近 N 个三角箭头",  minval=1, maxval=200, group=grpView)
+showSLTP          = input.bool(false, "显示 SL / TP 水平线",        group=grpView)
+maxRecentSLTP     = input.int(3,     "保留最近 N 笔信号的 SL/TP",  minval=1, maxval=20,  group=grpView)
+sltpRightBars     = input.int(15,    "SL/TP 线向右延伸 N 根",      minval=3, maxval=50,  group=grpView)
+showPanel         = input.bool(true, "显示右上角信息面板",          group=grpView)
+showStats         = input.bool(true, "面板显示历史胜率统计",        group=grpView)
+showBreakLevels   = input.bool(true, "显示最近突破位虚线",          group=grpView)
+
+maxHoldBars       = input.int(100,   "单笔信号最长等待 N 根 K 线（超时判未知）", minval=10, maxval=1000, group=grpView)
+tieBreakSL        = input.bool(true, "同根同时触 SL/TP 时按 SL 优先", group=grpView)
+
+// =============================================================================
+// 9. 信号可视化 + 结果追踪
+// =============================================================================
+// 状态：0=进行中 | 1=TP1 | 2=TP2 | 3=SL | 4=超时未知
+f_statusIcon(st) =>
+    r = "⏳ 进行中（暂未触及 SL / TP）"
+    if st == 1
+        r := "✅ 成功（触及 TP1）"
+    else if st == 2
+        r := "✅ 成功（触及 TP2）"
+    else if st == 3
+        r := "❌ 失败（触及 SL）"
+    else if st == 4
+        r := "⚠️ 未知（超时，" + str.tostring(maxHoldBars) + " 根内未触发）"
+    r
+
+f_basis(isLong) =>
+    htfTxt = enHTF ? (isLong ? (htfUp ? " | HTF↑" : " | HTF未对齐") : (htfDn ? " | HTF↓" : " | HTF未对齐")) : ""
+    vMult  = na(volEma) or volEma == 0 ? na : volume / volEma
+    volTxt = useVolFilter and not na(vMult) ? (" | Vol×" + str.tostring(vMult, "0.00")) : ""
+    "PA=" + (isLong ? "强阳突破" : "强阴破位")
+         + " | 趋势=" + trend
+         + " | RSI=" + str.tostring(rsi, "0.0")
+         + " | ATR=" + str.tostring(atr, format.mintick)
+         + htfTxt + volTxt
+
+f_buildTip(sigNm, basis, timeStr, entry, sl, tp1, tp2, status, exitPx, pnlPct, rMult, holdBars) =>
+    pctFmt = "0.00"
+    resLine = f_statusIcon(status)
+    if status != 0 and not na(exitPx)
+        resLine := resLine + "\n退出价=" + str.tostring(exitPx, format.mintick)
+             + " | 盈亏=" + str.tostring(pnlPct, pctFmt) + "%"
+             + " | R=" + str.tostring(rMult, "0.00")
+             + " | 持仓=" + str.tostring(holdBars) + " 根"
+    (
+        "【信号】 " + sigNm + "\n" +
+        "时间：" + timeStr + "\n" +
+        "依据：" + basis + "\n" +
+        "—————— 点位 ——————\n" +
+        "入场：" + str.tostring(entry, format.mintick) + "\n" +
+        "止损：" + str.tostring(sl,    format.mintick) + "\n" +
+        "止盈1：" + str.tostring(tp1,  format.mintick) + "\n" +
+        "止盈2：" + str.tostring(tp2,  format.mintick) + "\n" +
+        "—————— 结果 ——————\n" +
+        resLine
+    )
+
+// 追踪数组（按信号顺序一一对应）
+var array<label>  trkLabel    = array.new<label>()
+var array<int>    trkStatus   = array.new<int>()
+var array<bool>   trkIsLong   = array.new<bool>()
+var array<float>  trkEntry    = array.new<float>()
+var array<float>  trkSL       = array.new<float>()
+var array<float>  trkTP1      = array.new<float>()
+var array<float>  trkTP2      = array.new<float>()
+var array<int>    trkBarStart = array.new<int>()
+var array<float>  trkExitPx   = array.new<float>()
+var array<int>    trkHoldBars = array.new<int>()
+var array<string> trkSigNm    = array.new<string>()
+var array<string> trkBasis    = array.new<string>()
+var array<string> trkTimeStr  = array.new<string>()
+
+// SL / TP 水平线管理
+var array<line> sltpLines   = array.new<line>()
+var array<int>  sltpLineCnt = array.new<int>()
+
+// "最近一次信号"镜像（即使超过 maxRecentTriangles 被裁掉也能在面板显示）
+// Pine v6 要求给 var 显式类型的 na 加显式 cast，避免推断为 const 类型
+var string lastSigNm    = string(na)
+var string lastBasis    = string(na)
+var string lastTimeStr  = string(na)
+var float  lastEntry    = float(na)
+var float  lastSL       = float(na)
+var float  lastTP1      = float(na)
+var float  lastTP2      = float(na)
+var int    lastBarIdx   = int(na)
+var bool   lastIsLong   = bool(na)
+
+// 胜率统计
+var int cntWin     = 0
+var int cntLoss    = 0
+var int cntExpired = 0
+
+f_refreshTooltip(i) =>
+    if i >= 0 and i < array.size(trkLabel)
+        lbl      = array.get(trkLabel,    i)
+        sigNm    = array.get(trkSigNm,    i)
+        basis    = array.get(trkBasis,    i)
+        timeStr  = array.get(trkTimeStr,  i)
+        entry    = array.get(trkEntry,    i)
+        sl       = array.get(trkSL,       i)
+        tp1      = array.get(trkTP1,      i)
+        tp2      = array.get(trkTP2,      i)
+        st       = array.get(trkStatus,   i)
+        exitPx   = array.get(trkExitPx,   i)
+        holdBars = array.get(trkHoldBars, i)
+        isLong   = array.get(trkIsLong,   i)
+        pnlPct = 0.0
+        rMult  = 0.0
+        if st != 0 and not na(exitPx)
+            if isLong
+                pnlPct := (exitPx - entry) / entry * 100.0
+                rMult  := (exitPx - entry) / (entry - sl)
+            else
+                pnlPct := (entry - exitPx) / entry * 100.0
+                rMult  := (entry - exitPx) / (sl - entry)
+        tip = f_buildTip(sigNm, basis, timeStr, entry, sl, tp1, tp2, st, exitPx, pnlPct, rMult, holdBars)
+        label.set_tooltip(lbl, tip)
+
+// 每根 K 线检查所有未决信号是否触及 SL/TP/超时
+f_resolveOpen() =>
+    dW = 0
+    dL = 0
+    dE = 0
+    n  = array.size(trkLabel)
+    if n > 0
+        for i = 0 to n - 1
+            st = array.get(trkStatus, i)
+            if st == 0
+                isL  = array.get(trkIsLong,   i)
+                sl   = array.get(trkSL,       i)
+                tp1  = array.get(trkTP1,      i)
+                tp2  = array.get(trkTP2,      i)
+                bb   = array.get(trkBarStart, i)
+                hit1 = false
+                hit2 = false
+                hitS = false
+                if isL
+                    hit1 := high >= tp1
+                    hit2 := high >= tp2
+                    hitS := low  <= sl
+                else
+                    hit1 := low  <= tp1
+                    hit2 := low  <= tp2
+                    hitS := high >= sl
+                newSt = 0
+                ex    = float(na)
+                if tieBreakSL and hitS and (hit1 or hit2)
+                    newSt := 3
+                    ex    := sl
+                else if hit2
+                    newSt := 2
+                    ex    := tp2
+                else if hit1
+                    newSt := 1
+                    ex    := tp1
+                else if hitS
+                    newSt := 3
+                    ex    := sl
+                else if bar_index - bb >= maxHoldBars
+                    newSt := 4
+                    ex    := close
+                if newSt != 0
+                    array.set(trkStatus,   i, newSt)
+                    array.set(trkExitPx,   i, ex)
+                    array.set(trkHoldBars, i, bar_index - bb)
+                    f_refreshTooltip(i)
+                    if newSt == 1 or newSt == 2
+                        dW := dW + 1
+                    else if newSt == 3
+                        dL := dL + 1
+                    else
+                        dE := dE + 1
+    [dW, dL, dE]
+
+// 超过保留上限时，把最旧的裁掉；若被裁的仍是未决状态，计入 expired
+f_shrinkTracking() =>
+    dropped = 0
+    while array.size(trkLabel) > maxRecentTriangles
+        oldSt  = array.get(trkStatus, 0)
+        oldLbl = array.get(trkLabel,  0)
+        if not na(oldLbl)
+            label.delete(oldLbl)
+        array.shift(trkLabel)
+        array.shift(trkStatus)
+        array.shift(trkIsLong)
+        array.shift(trkEntry)
+        array.shift(trkSL)
+        array.shift(trkTP1)
+        array.shift(trkTP2)
+        array.shift(trkBarStart)
+        array.shift(trkExitPx)
+        array.shift(trkHoldBars)
+        array.shift(trkSigNm)
+        array.shift(trkBasis)
+        array.shift(trkTimeStr)
+        if oldSt == 0
+            dropped := dropped + 1
+    dropped
+
+f_cleanupOldSLTP() =>
+    while array.size(sltpLineCnt) > maxRecentSLTP
+        oldCnt = array.shift(sltpLineCnt)
+        for _k = 1 to oldCnt
+            if array.size(sltpLines) > 0
+                ln = array.shift(sltpLines)
+                if not na(ln)
+                    line.delete(ln)
+
+// 先跑一次结果检查（本根）
+[_dW, _dL, _dE] = f_resolveOpen()
+cntWin     := cntWin     + _dW
+cntLoss    := cntLoss    + _dL
+cntExpired := cntExpired + _dE
+
+// 信号发生 → 新建三角箭头 + SL/TP 线，并压入追踪数组
+if (breakoutLong or breakoutShort) and showSignals
+    isLong = breakoutLong
+    [e, sl, tp1, tp2] = f_calc(isLong)
+    sigNm   = isLong ? "① 顺势突破入场（多）" : "① 顺势突破入场（空）"
+    basis   = f_basis(isLong)
+    timeStr = str.format_time(time, "yyyy-MM-dd HH:mm", syminfo.timezone)
+
+    lbl = label.new(bar_index, isLong ? low : high,
+         text    = isLong ? "BUY"  : "SELL",
+         style   = isLong ? label.style_triangleup : label.style_triangledown,
+         color   = isLong ? color.new(color.green, 0) : color.new(color.red, 0),
+         textcolor = color.white,
+         size    = size.small,
+         yloc    = isLong ? yloc.belowbar : yloc.abovebar,
+         tooltip = "")
+
+    array.push(trkLabel,    lbl)
+    array.push(trkStatus,   0)
+    array.push(trkIsLong,   isLong)
+    array.push(trkEntry,    e)
+    array.push(trkSL,       sl)
+    array.push(trkTP1,      tp1)
+    array.push(trkTP2,      tp2)
+    array.push(trkBarStart, bar_index)
+    array.push(trkExitPx,   float(na))
+    array.push(trkHoldBars, 0)
+    array.push(trkSigNm,    sigNm)
+    array.push(trkBasis,    basis)
+    array.push(trkTimeStr,  timeStr)
+    f_refreshTooltip(array.size(trkLabel) - 1)
+
+    // 镜像到"最近一次信号"（即便之后被裁掉也能保留）
+    lastSigNm   := sigNm
+    lastBasis   := basis
+    lastTimeStr := timeStr
+    lastEntry   := e
+    lastSL      := sl
+    lastTP1     := tp1
+    lastTP2     := tp2
+    lastBarIdx  := bar_index
+    lastIsLong  := isLong
+
+    _dropped = f_shrinkTracking()
+    cntExpired := cntExpired + _dropped
+
+    if showSLTP
+        xL  = bar_index
+        xR  = bar_index + sltpRightBars
+        lnSL  = line.new(xL, sl,  xR, sl,  color=color.new(color.red,   30), style=line.style_dashed, width=1)
+        lnTP1 = line.new(xL, tp1, xR, tp1, color=color.new(color.green, 30), style=line.style_solid,  width=1)
+        lnTP2 = line.new(xL, tp2, xR, tp2, color=color.new(color.teal,  30), style=line.style_solid,  width=2)
+        array.push(sltpLines, lnSL)
+        array.push(sltpLines, lnTP1)
+        array.push(sltpLines, lnTP2)
+        array.push(sltpLineCnt, 3)
+        f_cleanupOldSLTP()
+
+    if isLong
+        lastLongBar := bar_index
+    else
+        lastShortBar := bar_index
+
+// =============================================================================
+// 10. 最近突破位虚线
+// =============================================================================
+var line refSHLine = line(na)
+var line refSLLine = line(na)
+if showBreakLevels
+    if not na(useSH)
+        if not na(refSHLine)
+            line.delete(refSHLine)
+        refSHLine := line.new(bar_index - 50, useSH, bar_index + 5, useSH,
+             color=color.new(color.red, 55), style=line.style_dashed, width=1)
+    if not na(useSL)
+        if not na(refSLLine)
+            line.delete(refSLLine)
+        refSLLine := line.new(bar_index - 50, useSL, bar_index + 5, useSL,
+             color=color.new(color.green, 55), style=line.style_dashed, width=1)
+
+// =============================================================================
+// 11. 信息面板（与 trade_is_practice.pine 样式一致：13 行黑底灰框 f_row）
+// =============================================================================
+var table infoTbl = table.new(position.top_right, 2, 13,
+     bgcolor      = color.new(color.black, 75),
+     border_color = color.new(color.gray, 60),
+     border_width = 1)
+
+f_row(r, k, v, col) =>
+    table.cell(infoTbl, 0, r, k, text_color=color.new(color.gray, 0), text_size=size.small)
+    table.cell(infoTbl, 1, r, v, text_color=col,                      text_size=size.small)
+
+if showPanel and barstate.islast
+    trendTxt = trend == "up" ? "上升趋势 ▲" : trend == "down" ? "下降趋势 ▼" : "区间震荡 ─"
+    trendCol = trend == "up" ? color.lime   : trend == "down" ? color.red    : color.yellow
+    htfTxt   = enHTF ? (htfUp ? "HTF ▲ " + htfTF : htfDn ? "HTF ▼ " + htfTF : "HTF ─ " + htfTF) : "未启用"
+    htfCol   = enHTF ? (htfUp ? color.lime : htfDn ? color.red : color.yellow) : color.gray
+
+    modeTxt = useCustomParams ? (overridePreset ? "🔧 手动覆盖" : "⚙️ 自定义") : "📌 预设"
+    f_row(0, "品种 / 周期",  syminfo.ticker + " · " + timeframe.period + " · " + preset + " (" + modeTxt + ")", color.white)
+    f_row(1, "趋势结构",     trendTxt, trendCol)
+    f_row(2, "多周期共振",   htfTxt, htfCol)
+    f_row(3, "MA20 / MA60",  str.tostring(maFast, format.mintick) + " / " + str.tostring(maMid, format.mintick), color.white)
+    f_row(4, "RSI(" + str.tostring(rsiLen) + ")", str.tostring(rsi, "0.0"),
+         rsi >= 70 ? color.red : rsi <= 30 ? color.green : color.white)
+    f_row(5, "ATR(" + str.tostring(atrLen) + ")", str.tostring(atr, format.mintick), color.white)
+    f_row(6, "最近波段 H/L",
+         (na(useSH) ? "—" : str.tostring(useSH, format.mintick)) + " / "
+         + (na(useSL) ? "—" : str.tostring(useSL, format.mintick)), color.aqua)
+
+    // 过滤状态（用户调试利器：看哪道门没过）
+    fltParts = array.new<string>()
+    if not (trend == "up" or trend == "down")
+        array.push(fltParts, "趋势区间")
+    if not (strongBull or strongBear)
+        array.push(fltParts, "非强趋势棒")
+    if not volOK
+        array.push(fltParts, "量能不足")
+    if not (rsiOKLong or rsiOKShort)
+        array.push(fltParts, "RSI越界")
+    if not consolidationOK
+        array.push(fltParts, "未充分盘整")
+    if enHTF and not (htfUp or htfDn)
+        array.push(fltParts, "HTF横盘")
+    if requireAboveMA60 and not (close > maMid or close < maMid)
+        array.push(fltParts, "价卡MA60")
+    if requirePullback and not (pullbackOKLong or pullbackOKShort)
+        array.push(fltParts, "无回撤")
+    if not (noOverextLong or noOverextShort)
+        array.push(fltParts, "连涨/连跌追高")
+    fltText = array.size(fltParts) == 0 ? "✓ 全部通过" : "✗ " + array.join(fltParts, " / ")
+    fltCol  = array.size(fltParts) == 0 ? color.lime : color.orange
+    f_row(7, "过滤状态", fltText, fltCol)
+
+    curText = breakoutLong ? "🟢 ① 顺势突破入场（多）"
+         : breakoutShort ? "🔴 ① 顺势突破入场（空）"
+         : "— 当前K线暂无信号 —"
+    curCol  = breakoutLong ? color.lime : breakoutShort ? color.red : color.gray
+    f_row(8, "当前K线信号", curText, curCol)
+
+    if na(lastBarIdx)
+        f_row(9,  "最近一次信号", "— 尚未出现任何信号 —", color.gray)
+        f_row(10, "入场/SL/TP1/TP2", "—", color.gray)
+        f_row(11, "信号结果",      "—", color.gray)
+    else
+        barsAgo = bar_index - lastBarIdx
+        sinceTxt = barsAgo == 0 ? "本根K线" : str.tostring(barsAgo) + " 根前"
+        recText = (lastIsLong ? "🟢 " : "🔴 ") + lastSigNm + "  ·  " + sinceTxt
+        recCol  = lastIsLong ? color.lime : color.red
+        f_row(9, "最近一次信号", recText, recCol)
+        f_row(10, "入场/SL/TP1/TP2",
+             str.tostring(lastEntry, format.mintick) + " / "
+             + str.tostring(lastSL,   format.mintick) + " / "
+             + str.tostring(lastTP1,  format.mintick) + " / "
+             + str.tostring(lastTP2,  format.mintick),
+             color.white)
+
+        // 到 tracking 数组里查最近一次信号的结果
+        idxLast = -1
+        szTk = array.size(trkLabel)
+        if szTk > 0
+            for i = szTk - 1 to 0
+                if array.get(trkBarStart, i) == lastBarIdx
+                    idxLast := i
+                    break
+        resText = "— 跟踪数据已清理 —"
+        resCol  = color.gray
+        if idxLast >= 0
+            st = array.get(trkStatus, idxLast)
+            if st == 0
+                resText := "⏳ 进行中（" + str.tostring(barsAgo) + " 根未触发 SL/TP）"
+                resCol  := color.yellow
+            else
+                exitPx  = array.get(trkExitPx, idxLast)
+                hold    = array.get(trkHoldBars, idxLast)
+                entry0  = array.get(trkEntry, idxLast)
+                sl0     = array.get(trkSL,    idxLast)
+                isL0    = array.get(trkIsLong, idxLast)
+                pnlPct  = entry0 != 0 ? (isL0 ? (exitPx - entry0) : (entry0 - exitPx)) / entry0 * 100 : 0.0
+                rMul    = math.abs(entry0 - sl0) > 0 ? (isL0 ? (exitPx - entry0) : (entry0 - exitPx)) / math.abs(entry0 - sl0) : 0.0
+                stTxt   = st == 1 ? "✅ 触及TP1" : st == 2 ? "✅ 触及TP2" : st == 3 ? "❌ 触及SL" : "⚠️ 超时"
+                resText := stTxt + "  " + str.tostring(pnlPct, "+#.##") + "%  " + str.tostring(rMul, "+#.##") + "R  (持仓 " + str.tostring(hold) + ")"
+                resCol  := (st == 1 or st == 2) ? color.lime : (st == 3 ? color.red : color.orange)
+        f_row(11, "信号结果", resText, resCol)
+
+    if showStats
+        openNow = 0
+        szT = array.size(trkStatus)
+        if szT > 0
+            for i = 0 to szT - 1
+                if array.get(trkStatus, i) == 0
+                    openNow := openNow + 1
+        winRate = cntWin + cntLoss > 0 ? cntWin * 100.0 / (cntWin + cntLoss) : 0.0
+        statText = (
+             "✅ " + str.tostring(cntWin)
+             + "  ❌ " + str.tostring(cntLoss)
+             + "  ⏳ " + str.tostring(openNow)
+             + "  ⚠️ " + str.tostring(cntExpired)
+             + "   胜率 " + (cntWin + cntLoss > 0 ? str.tostring(winRate, "#.#") + "%" : "—")
+             )
+        statCol = cntWin + cntLoss == 0 ? color.gray : (winRate >= 50 ? color.lime : color.red)
+        f_row(12, "胜率统计", statText, statCol)
+    else
+        f_row(12, "胜率统计", "— 已关闭 —", color.gray)
+
+// =============================================================================
+// 12. 报警
+// =============================================================================
+alertcondition(breakoutLong,  "PA 顺势突破入场（多）", "BTC/GOLD 顺势突破入场做多信号触发")
+alertcondition(breakoutShort, "PA 顺势突破入场（空）", "BTC/GOLD 顺势突破入场做空信号触发")
+
+if breakoutLong
+    alert("PA 顺势突破入场（多）- " + syminfo.ticker + " @ " + str.tostring(close, format.mintick), alert.freq_once_per_bar)
+if breakoutShort
+    alert("PA 顺势突破入场（空）- " + syminfo.ticker + " @ " + str.tostring(close, format.mintick), alert.freq_once_per_bar)
